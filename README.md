@@ -206,13 +206,19 @@ mmdbio read --db ips.mmdb --ip 8.8.8.8
 `ips.txt` has `8.8.8.8`, `1.1.1.1` and `9.9.9.9`, one per line:
 
 ```bash
-mmdbio read --db ips.mmdb --input ips.txt
+mmdbio read --db ips.mmdb --input ips.txt --fields asn,city
 ```
 
-```text
+```json
 {
-  "1.1.1.1": { "asn": "13335", "city": "Sydney", ... },
-  "8.8.8.8": { "asn": "15169", "city": "Mountain View", ... },
+  "1.1.1.1": {
+    "asn": "13335",
+    "city": "Sydney"
+  },
+  "8.8.8.8": {
+    "asn": "15169",
+    "city": "Mountain View"
+  },
   "9.9.9.9": null
 }
 ```
