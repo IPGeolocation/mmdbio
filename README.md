@@ -430,7 +430,7 @@ mmdbio completion uninstall
 
 ## Config file
 
-```json
+```json title="Configuration"
 {
   "input": "ips.csv",
   "output": "typed.mmdb",
@@ -446,7 +446,7 @@ mmdbio import --config build.json --size 32   # an option on the command line wi
 
 `${name}` in a path comes from `vars`, and `--var` changes it for one run:
 
-```json
+```json title="Configuration"
 {"vars": {"root": "~/data"}, "input": "${root}/ranges.csv", "output": "${root}/ranges.mmdb"}
 ```
 
@@ -476,13 +476,13 @@ Paths are relative to the config file. Keys starting with `_` are notes.
 A record template builds nested records from several CSV files. It goes under
 `record` in a config file.
 
-```text
+```text title="Input files"
 ranges.csv:     start_ip,end_ip,country_id,city_name_id,latitude,radius,time_zone
 countries.csv:  id,iso_code,name_id
 names.csv:      id,name_en,name_de
 ```
 
-```json
+```json title="Configuration"
 {
   "input": "${root}/ranges.csv",
   "output": "${root}/city.mmdb",
