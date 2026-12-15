@@ -4,6 +4,9 @@ mmdbio is a command-line tool for MMDB files. Use it to look up IP
 addresses, export data, compare two files, check a file, make a file smaller,
 and build your own MMDB file from CSV or JSON.
 
+Read [how we made one of our largest MMDB builds about 60x faster with about 85x less memory](https://ipgeolocation.io/blog/how-we-rebuilt-our-mmdb-pipeline)
+with mmdbio v2.0.0.
+
 It is one program with nothing else to install, for Linux, macOS, Windows and
 the BSDs. It replaces the older Go version of mmdbio, and all the old
 commands and options still work.
@@ -254,6 +257,9 @@ mmdbio read --db ips.mmdb --input ips.txt -f jsonl --out result.jsonl
 | `--no-header` | CSV/TSV without the header line. |
 | `--out file` | Write to a file (one address in JSON always prints on the screen). |
 
+To read MMDB files from your own code instead, see
+[how to read an MMDB file in Python, Go, Node.js, and Java](https://ipgeolocation.io/tutorials/how-to-read-mmdb-file).
+
 ### export
 
 ```bash
@@ -420,6 +426,9 @@ Records changed: 1
 mmdbio diff --old ips.mmdb --new ips-new.mmdb --summary   # Added: 2 | Removed: 2 | Modified: 1
 mmdbio diff --old ips.mmdb --new ips-new.mmdb --json      # with the full records
 ```
+
+Moving to our files from another provider's? Our tutorial shows how to
+[compare files before a migration](https://ipgeolocation.io/tutorials/migrate-from-maxmind).
 
 ### completion
 
