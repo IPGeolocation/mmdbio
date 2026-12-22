@@ -437,7 +437,7 @@ mmdbio completion install     # bash, zsh, fish or PowerShell; open a new termin
 mmdbio completion uninstall
 ```
 
-## Config file
+## Config File
 
 ```json title="Configuration"
 {
@@ -480,7 +480,7 @@ Paths are relative to the config file. Keys starting with `_` are notes.
 | `shrink`, `temp_dir`, `memory_mb` | `--shrink`, `--tmp-dir`, `--memory` |
 | `record` | a [record template](#record-templates) |
 
-## Record templates
+## Record Templates
 
 A record template builds nested records from several CSV files. It goes under
 `record` in a config file.
@@ -549,7 +549,7 @@ A row of `ranges.csv` becomes:
 | `{"$first": [...]}` | The first value that isn't empty. |
 | `{"$col": "column", ...}` | A column, with any of these steps, run in this order: `$trim`, `$case` (`upper`/`lower`), `$empty_if` (`["0", "-"]`), `$strip_prefix` (`{"equals": "country_code", "sep": "-"}`), `$one_of` (`["a", "b"]`), `$chars` (`"A-Z0-9"`), `$length` (`[2, 3]`), `$number` (`[-90, 90]`), `$ceil`, `$default` (`"unknown"`), `$parse` (`literal` or `list`), `$type` (`"uint16"`). |
 
-## C library
+## C Library
 
 ```bash
 make lib    # build/libmmdbio.a and include/mmdbio.h
@@ -575,7 +575,7 @@ cc -Iinclude my.c build/libmmdbio.a -lm    # add -lpsapi on Windows
 `include/mmdbio.h` lists every function, and `examples/lib_example.c` is a
 working example.
 
-## Upgrading from the Go version
+## Upgrading from the Go Version
 
 All commands and options of the Go version (1.x) still work. What changed:
 
