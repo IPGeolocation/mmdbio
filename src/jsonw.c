@@ -20,7 +20,8 @@ void jw_value(buf_t *out, const dnode *v, const char *prefix, int depth)
 			buf_append(out, "{}", 2);
 			return;
 		}
-		uint32_t *idx = dnode_sorted_pairs(v);
+		uint32_t stack[DNODE_SORT_STACK];
+		uint32_t *idx = dnode_sort_pairs(v, stack, DNODE_SORT_STACK);
 		buf_push(out, '{');
 		for (uint32_t i = 0; i < v->n; i++) {
 			if (i)
@@ -33,7 +34,8 @@ void jw_value(buf_t *out, const dnode *v, const char *prefix, int depth)
 		}
 		jw_newline(out, prefix, depth);
 		buf_push(out, '}');
-		free(idx);
+		if (idx != stack)
+			free(idx);
 		return;
 	}
 	if (v->kind == T_ARRAY) {

@@ -1,5 +1,7 @@
 #include "utf8.h"
 
+#include <string.h>
+
 int go_decode_rune(const uint8_t *s, size_t n, uint32_t *r)
 {
 	*r = UTF8_RUNE_ERROR;
@@ -77,6 +79,15 @@ bool utf8_valid(const uint8_t *s, size_t n)
 {
 	size_t i = 0;
 	while (i < n) {
+		while (i + 8 <= n) {
+			uint64_t w;
+			memcpy(&w, s + i, 8);
+			if (w & 0x8080808080808080ULL)
+				break;
+			i += 8;
+		}
+		if (i == n)
+			return true;
 		if (s[i] < 0x80) {
 			i++;
 			continue;

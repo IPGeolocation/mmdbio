@@ -5,6 +5,8 @@
 #if defined(__x86_64__)
 #include <cpuid.h>
 #include <immintrin.h>
+#elif defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
+#include <arm_neon.h>
 #endif
 
 static const uint32_t K[64] = {
@@ -101,6 +103,61 @@ static void compress_shani(uint32_t st[8], const uint8_t *p, size_t blocks)
 	_mm_storeu_si128((__m128i *)&st[0], state0);
 	_mm_storeu_si128((__m128i *)&st[4], state1);
 }
+#elif defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
+static void compress_arm_sha2(uint32_t st[8], const uint8_t *p, size_t blocks)
+{
+	uint32x4_t abcd = vld1q_u32(&st[0]);
+	uint32x4_t efgh = vld1q_u32(&st[4]);
+
+	while (blocks--) {
+		uint32x4_t abcd_orig = abcd, efgh_orig = efgh;
+		uint32x4_t w0, w1, w2, w3;
+#if defined(__AARCH64EB__)
+		w0 = vreinterpretq_u32_u8(vld1q_u8(p));
+		w1 = vreinterpretq_u32_u8(vld1q_u8(p + 16));
+		w2 = vreinterpretq_u32_u8(vld1q_u8(p + 32));
+		w3 = vreinterpretq_u32_u8(vld1q_u8(p + 48));
+#else
+		w0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p)));
+		w1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16)));
+		w2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 32)));
+		w3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 48)));
+#endif
+		uint32x4_t t, wk;
+#define ARM_SHA256_4R(w, g)                                  \
+	do {                                                 \
+		wk = vaddq_u32((w), vld1q_u32(&K[4 * (g)])); \
+		t = abcd;                                    \
+		abcd = vsha256hq_u32(abcd, efgh, wk);        \
+		efgh = vsha256h2q_u32(efgh, t, wk);          \
+	} while (0)
+#define ARM_SHA256_MSG(a, b, c, d) (a) = vsha256su1q_u32(vsha256su0q_u32((a), (b)), (c), (d))
+
+		ARM_SHA256_4R(w0, 0);  ARM_SHA256_MSG(w0, w1, w2, w3);
+		ARM_SHA256_4R(w1, 1);  ARM_SHA256_MSG(w1, w2, w3, w0);
+		ARM_SHA256_4R(w2, 2);  ARM_SHA256_MSG(w2, w3, w0, w1);
+		ARM_SHA256_4R(w3, 3);  ARM_SHA256_MSG(w3, w0, w1, w2);
+		ARM_SHA256_4R(w0, 4);  ARM_SHA256_MSG(w0, w1, w2, w3);
+		ARM_SHA256_4R(w1, 5);  ARM_SHA256_MSG(w1, w2, w3, w0);
+		ARM_SHA256_4R(w2, 6);  ARM_SHA256_MSG(w2, w3, w0, w1);
+		ARM_SHA256_4R(w3, 7);  ARM_SHA256_MSG(w3, w0, w1, w2);
+		ARM_SHA256_4R(w0, 8);  ARM_SHA256_MSG(w0, w1, w2, w3);
+		ARM_SHA256_4R(w1, 9);  ARM_SHA256_MSG(w1, w2, w3, w0);
+		ARM_SHA256_4R(w2, 10); ARM_SHA256_MSG(w2, w3, w0, w1);
+		ARM_SHA256_4R(w3, 11); ARM_SHA256_MSG(w3, w0, w1, w2);
+		ARM_SHA256_4R(w0, 12);
+		ARM_SHA256_4R(w1, 13);
+		ARM_SHA256_4R(w2, 14);
+		ARM_SHA256_4R(w3, 15);
+#undef ARM_SHA256_4R
+#undef ARM_SHA256_MSG
+		abcd = vaddq_u32(abcd, abcd_orig);
+		efgh = vaddq_u32(efgh, efgh_orig);
+		p += 64;
+	}
+	vst1q_u32(&st[0], abcd);
+	vst1q_u32(&st[4], efgh);
+}
 #endif
 
 typedef void (*compress_fn)(uint32_t st[8], const uint8_t *p, size_t blocks);
@@ -134,6 +191,23 @@ static void digest_with(compress_fn fn, const uint8_t *data, size_t len, uint8_t
 	}
 }
 
+#if defined(__x86_64__) || (defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO)))
+static bool self_test_accel(compress_fn fn)
+{
+	uint8_t msg[300], x[32], y[32];
+	for (size_t i = 0; i < sizeof msg; i++)
+		msg[i] = (uint8_t)(i * 131 + 7);
+	static const size_t lens[] = {0, 3, 55, 56, 63, 64, 65, 119, 128, 300};
+	for (size_t i = 0; i < sizeof lens / sizeof lens[0]; i++) {
+		digest_with(compress_portable, msg, lens[i], x);
+		digest_with(fn, msg, lens[i], y);
+		if (memcmp(x, y, 32) != 0)
+			return false;
+	}
+	return true;
+}
+#endif
+
 static compress_fn choose(void)
 {
 #if defined(__x86_64__)
@@ -142,22 +216,13 @@ static compress_fn choose(void)
 		unsigned a1, b1, c1, d1;
 		/* SSSE3 (ecx bit 9) and SSE4.1 (ecx bit 19) of leaf 1 */
 		if (__get_cpuid(1, &a1, &b1, &c1, &d1) && (c1 & (1u << 9)) && (c1 & (1u << 19))) {
-			/* self-test against the portable code before trusting it */
-			uint8_t msg[300], x[32], y[32];
-			for (size_t i = 0; i < sizeof msg; i++)
-				msg[i] = (uint8_t)(i * 131 + 7);
-			bool same = true;
-			static const size_t lens[] = {0, 3, 55, 56, 63, 64, 65, 119, 128, 300};
-			for (size_t i = 0; i < sizeof lens / sizeof lens[0]; i++) {
-				digest_with(compress_portable, msg, lens[i], x);
-				digest_with(compress_shani, msg, lens[i], y);
-				if (memcmp(x, y, 32) != 0)
-					same = false;
-			}
-			if (same)
+			if (self_test_accel(compress_shani))
 				return compress_shani;
 		}
 	}
+#elif defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
+	if (self_test_accel(compress_arm_sha2))
+		return compress_arm_sha2;
 #endif
 	return compress_portable;
 }

@@ -49,6 +49,8 @@ static inline void buf_push(buf_t *b, uint8_t c)
 	b->p[b->len++] = c;
 }
 void buf_append(buf_t *b, const void *data, size_t n);
+void buf_append_u64(buf_t *b, uint64_t v);
+void buf_append_i64(buf_t *b, int64_t v);
 void buf_printf(buf_t *b, const char *fmt, ...) PRINTF_FMT(2, 3);
 const char *buf_cstr(buf_t *b); /* NUL-terminates without counting it */
 void buf_free(buf_t *b);

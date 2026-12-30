@@ -8,6 +8,7 @@
 #include "compat.h"
 
 #include "cmds.h"
+#include "dtoa.h"
 #include "mmdb_enc.h"
 
 command *const all_commands[] = {&cmd_completion, &cmd_diff, &cmd_export, &cmd_import, &cmd_inspect,
@@ -50,6 +51,8 @@ const dnode *extract_field(const dnode *v, const char *path)
 /* strconv.FormatFloat(f, 'g', -1, bits), which fmt's %v uses. */
 static void go_float_g(double f, int bits, buf_t *out)
 {
+	if (bits == 32)
+		f = (double)(float)f;
 	if (isnan(f)) {
 		buf_append(out, "NaN", 3);
 		return;
@@ -63,51 +66,70 @@ static void go_float_g(double f, int bits, buf_t *out)
 		return;
 	}
 	char tmp[64];
-	int prec = 1;
-	for (; prec <= 17; prec++) {
-		snprintf(tmp, sizeof tmp, "%.*e", prec - 1, f);
-		double back = strtod(tmp, NULL);
-		if (bits == 32 ? (float)back == (float)f : back == f)
-			break;
+	char *p = tmp;
+	if (signbit(f)) {
+		*p++ = '-';
+		f = -f;
 	}
-	/* tmp is [-]d.ddde[+-]xx: split into digits and exponent */
-	char digits[32];
+	uint64_t sig;
+	int32_t exp10;
+	dtoa_shortest(f, bits, &sig, &exp10);
+	char rev[24];
 	int nd = 0;
-	const char *p = tmp;
-	bool neg = *p == '-';
-	if (neg)
-		p++;
-	for (; *p && *p != 'e'; p++)
-		if (*p >= '0' && *p <= '9')
-			digits[nd++] = *p;
-	int exp = atoi(p + 1);
-	while (nd > 1 && digits[nd - 1] == '0')
-		nd--;
-	if (neg)
-		buf_push(out, '-');
+	do {
+		rev[nd++] = (char)('0' + (sig % 10));
+		sig /= 10;
+	} while (sig);
+	char digits[24];
+	for (int i = 0; i < nd; i++)
+		digits[i] = rev[nd - 1 - i];
+	int32_t exp = exp10 + nd - 1;
 	/* shortest 'g' switches to %e below 1e-4 and from 1e6 on */
 	if (exp < -4 || exp >= 6) {
-		buf_push(out, (uint8_t)digits[0]);
+		*p++ = digits[0];
 		if (nd > 1) {
-			buf_push(out, '.');
-			buf_append(out, digits + 1, (size_t)(nd - 1));
+			*p++ = '.';
+			memcpy(p, digits + 1, (size_t)(nd - 1));
+			p += nd - 1;
 		}
-		buf_printf(out, "e%c%02d", exp < 0 ? '-' : '+', exp < 0 ? -exp : exp);
-		return;
+		*p++ = 'e';
+		int32_t ae;
+		if (exp < 0) {
+			*p++ = '-';
+			ae = -exp;
+		} else {
+			*p++ = '+';
+			ae = exp;
+		}
+		if (ae >= 100) {
+			*p++ = (char)('0' + ae / 100);
+			*p++ = (char)('0' + (ae / 10) % 10);
+			*p++ = (char)('0' + ae % 10);
+		} else {
+			*p++ = (char)('0' + ae / 10);
+			*p++ = (char)('0' + ae % 10);
+		}
+	} else if (exp < 0) {
+		*p++ = '0';
+		*p++ = '.';
+		for (int32_t i = 0; i < -exp - 1; i++)
+			*p++ = '0';
+		memcpy(p, digits, (size_t)nd);
+		p += nd;
+	} else if (exp + 1 >= nd) {
+		memcpy(p, digits, (size_t)nd);
+		p += nd;
+		for (int32_t i = 0; i < exp + 1 - nd; i++)
+			*p++ = '0';
+	} else {
+		int32_t ipart = exp + 1;
+		memcpy(p, digits, (size_t)ipart);
+		p += ipart;
+		*p++ = '.';
+		memcpy(p, digits + ipart, (size_t)(nd - ipart));
+		p += nd - ipart;
 	}
-	if (exp < 0) {
-		buf_append(out, "0.", 2);
-		for (int i = 0; i < -exp - 1; i++)
-			buf_push(out, '0');
-		buf_append(out, digits, (size_t)nd);
-		return;
-	}
-	for (int i = 0; i <= exp; i++)
-		buf_push(out, (uint8_t)(i < nd ? digits[i] : '0'));
-	if (nd > exp + 1) {
-		buf_push(out, '.');
-		buf_append(out, digits + exp + 1, (size_t)(nd - exp - 1));
-	}
+	buf_append(out, tmp, (size_t)(p - tmp));
 }
 
 void go_sprint(const dnode *v, buf_t *out)
@@ -119,10 +141,10 @@ void go_sprint(const dnode *v, buf_t *out)
 	case T_UINT16:
 	case T_UINT32:
 	case T_UINT64:
-		buf_printf(out, "%llu", (unsigned long long)v->u);
+		buf_append_u64(out, v->u);
 		break;
 	case T_INT32:
-		buf_printf(out, "%lld", (long long)(int64_t)v->u);
+		buf_append_i64(out, (int64_t)v->u);
 		break;
 	case T_UINT128:
 		json_u128(out, v->u_hi, v->u);
@@ -138,8 +160,11 @@ void go_sprint(const dnode *v, buf_t *out)
 		break;
 	case T_BYTES:
 		buf_push(out, '[');
-		for (uint32_t i = 0; i < v->n; i++)
-			buf_printf(out, i ? " %u" : "%u", v->s[i]);
+		for (uint32_t i = 0; i < v->n; i++) {
+			if (i)
+				buf_push(out, ' ');
+			buf_append_u64(out, v->s[i]);
+		}
 		buf_push(out, ']');
 		break;
 	case T_ARRAY:
@@ -152,7 +177,8 @@ void go_sprint(const dnode *v, buf_t *out)
 		buf_push(out, ']');
 		break;
 	case T_MAP: {
-		uint32_t *idx = dnode_sorted_pairs(v);
+		uint32_t stack[DNODE_SORT_STACK];
+		uint32_t *idx = dnode_sort_pairs(v, stack, DNODE_SORT_STACK);
 		buf_append(out, "map[", 4);
 		for (uint32_t i = 0; i < v->n; i++) {
 			if (i)
@@ -162,7 +188,8 @@ void go_sprint(const dnode *v, buf_t *out)
 			go_sprint(&v->items[2 * idx[i] + 1], out);
 		}
 		buf_push(out, ']');
-		free(idx);
+		if (idx != stack)
+			free(idx);
 		break;
 	}
 	}

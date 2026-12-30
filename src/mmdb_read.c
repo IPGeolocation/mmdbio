@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "compat.h"
+#include "dtoa.h"
 #include "mmdb_enc.h"
 #include "utf8.h"
 
@@ -78,7 +79,7 @@ static int offset_err(void)
 static bool has_range(uint64_t len, uint64_t off, uint64_t size) { return size <= len && off <= len - size; }
 
 /* decodeCtrlData */
-static int ctrl(const mdec *d, uint64_t off, uint32_t *kind, uint64_t *size, uint64_t *next)
+static inline int ctrl(const mdec *d, uint64_t off, uint32_t *kind, uint64_t *size, uint64_t *next)
 {
 	if (off >= d->len)
 		return offset_err();
@@ -117,7 +118,7 @@ static int ctrl(const mdec *d, uint64_t off, uint32_t *kind, uint64_t *size, uin
 }
 
 /* decodePointer */
-static int pointer_at(const mdec *d, uint64_t size, uint64_t off, uint64_t *target, uint64_t *next)
+static inline int pointer_at(const mdec *d, uint64_t size, uint64_t off, uint64_t *target, uint64_t *next)
 {
 	uint64_t psz = ((size >> 3) & 3) + 1;
 	uint64_t no = off + psz;
@@ -391,13 +392,46 @@ static int cmp_pair(const void *x, const void *y)
 	return bytes_cmp(a->s, a->n, b->s, b->n);
 }
 
+static void sort_pair_idx(const dnode *items, uint32_t *idx, uint32_t n)
+{
+	if (n <= 1)
+		return;
+	if (n <= 32) {
+		for (uint32_t i = 1; i < n; i++) {
+			uint32_t k = idx[i];
+			const dnode *kv = &items[2 * k];
+			uint32_t j = i;
+			while (j > 0) {
+				const dnode *prev = &items[2 * idx[j - 1]];
+				if (bytes_cmp(prev->s, prev->n, kv->s, kv->n) <= 0)
+					break;
+				idx[j] = idx[j - 1];
+				j--;
+			}
+			idx[j] = k;
+		}
+		return;
+	}
+	sort_ctx = items;
+	qsort(idx, n, sizeof *idx, cmp_pair);
+}
+
+uint32_t *dnode_sort_pairs(const dnode *v, uint32_t *stack, size_t stack_cap)
+{
+	uint32_t n = v->n;
+	uint32_t *idx = n <= stack_cap ? stack : xmalloc((size_t)n * sizeof *idx);
+	for (uint32_t i = 0; i < n; i++)
+		idx[i] = i;
+	sort_pair_idx(v->items, idx, n);
+	return idx;
+}
+
 uint32_t *dnode_sorted_pairs(const dnode *v)
 {
 	uint32_t *idx = xmalloc((v->n ? v->n : 1) * sizeof *idx);
 	for (uint32_t i = 0; i < v->n; i++)
 		idx[i] = i;
-	sort_ctx = v->items;
-	qsort(idx, v->n, sizeof *idx, cmp_pair);
+	sort_pair_idx(v->items, idx, v->n);
 	return idx;
 }
 
@@ -442,7 +476,8 @@ void dnode_canonical(const dnode *v, buf_t *out)
 			dnode_canonical(&v->items[i], out);
 		break;
 	case T_MAP: {
-		uint32_t *idx = dnode_sorted_pairs(v);
+		uint32_t stack[DNODE_SORT_STACK];
+		uint32_t *idx = dnode_sort_pairs(v, stack, DNODE_SORT_STACK);
 		put_uvarint(out, v->n);
 		for (uint32_t i = 0; i < v->n; i++) {
 			const dnode *k = &v->items[2 * idx[i]];
@@ -450,23 +485,59 @@ void dnode_canonical(const dnode *v, buf_t *out)
 			buf_append(out, k->s, k->n);
 			dnode_canonical(&v->items[2 * idx[i] + 1], out);
 		}
-		free(idx);
+		if (idx != stack)
+			free(idx);
 		break;
 	}
 	}
+}
+
+static inline bool json_plain(uint8_t c)
+{
+	if (c >= 0x80)
+		return false;
+	static const uint64_t mask[2] = {
+		0xffffffff00000000ULL & ~((1ULL << '"') | (1ULL << '&') | (1ULL << '<') | (1ULL << '>')),
+		~((uint64_t)1 << ('\\' - 64)),
+	};
+	return (mask[c >> 6] >> (c & 63)) & 1;
 }
 
 /* encoding/json string escaping, HTML-safe as json.Marshal does. */
 void json_string(buf_t *out, const uint8_t *s, size_t n)
 {
 	static const char hex[] = "0123456789abcdef";
-	buf_push(out, '"');
-	for (size_t i = 0; i < n;) {
+	buf_grow(out, n + 2);
+	out->p[out->len++] = '"';
+	size_t i = 0;
+	while (i < n && json_plain(s[i]))
+		i++;
+	if (i == n) {
+		if (n) {
+			memcpy(out->p + out->len, s, n);
+			out->len += n;
+		}
+		out->p[out->len++] = '"';
+		return;
+	}
+	if (i > 0) {
+		memcpy(out->p + out->len, s, i);
+		out->len += i;
+	}
+	while (i < n) {
+		size_t start = i;
+		while (i < n && json_plain(s[i]))
+			i++;
+		if (i > start) {
+			buf_append(out, s + start, i - start);
+			if (i == n)
+				break;
+		}
 		uint8_t c = s[i];
 		if (c < 0x80) {
 			if (c == '"' || c == '\\') {
-				buf_push(out, '\\');
-				buf_push(out, c);
+				uint8_t esc[2] = {'\\', c};
+				buf_append(out, esc, 2);
 			} else if (c == '\n') {
 				buf_append(out, "\\n", 2);
 			} else if (c == '\r') {
@@ -477,12 +548,9 @@ void json_string(buf_t *out, const uint8_t *s, size_t n)
 				buf_append(out, "\\b", 2);
 			} else if (c == '\f') {
 				buf_append(out, "\\f", 2);
-			} else if (c < 0x20 || c == '<' || c == '>' || c == '&') {
-				buf_append(out, "\\u00", 4);
-				buf_push(out, (uint8_t)hex[c >> 4]);
-				buf_push(out, (uint8_t)hex[c & 15]);
 			} else {
-				buf_push(out, c);
+				uint8_t esc[6] = {'\\', 'u', '0', '0', (uint8_t)hex[c >> 4], (uint8_t)hex[c & 15]};
+				buf_append(out, esc, 6);
 			}
 			i++;
 			continue;
@@ -492,7 +560,8 @@ void json_string(buf_t *out, const uint8_t *s, size_t n)
 		if (r == UTF8_RUNE_ERROR && size == 1) {
 			buf_append(out, "\\ufffd", 6);
 		} else if (r == 0x2028 || r == 0x2029) {
-			buf_printf(out, "\\u%04x", r);
+			uint8_t esc[6] = {'\\', 'u', '2', '0', '2', r == 0x2028 ? '8' : '9'};
+			buf_append(out, esc, 6);
 		} else {
 			buf_append(out, s + i, (size_t)size);
 		}
@@ -503,42 +572,88 @@ void json_string(buf_t *out, const uint8_t *s, size_t n)
 
 void json_float(buf_t *out, double f, int bits)
 {
+	if (bits == 32)
+		f = (double)(float)f;
 	if (isnan(f) || isinf(f)) {
 		buf_append(out, "null", 4);
 		return;
 	}
-	char tmp[128];
-	int prec = 1;
-	for (; prec <= 17; prec++) {
-		snprintf(tmp, sizeof tmp, "%.*g", prec, f);
-		double back = strtod(tmp, NULL);
-		if (bits == 32 ? (float)back == (float)f : back == f)
-			break;
+	if (f == 0.0) {
+		if (signbit(f))
+			buf_append(out, "-0", 2);
+		else
+			buf_push(out, '0');
+		return;
 	}
-	double af = fabs(f);
-	if (af != 0 && (af < 1e-6 || af >= 1e21)) {
-		snprintf(tmp, sizeof tmp, "%.*e", prec - 1, f);
-		/* encoding/json cleans e-07 up to e-7 */
-		size_t n = strlen(tmp);
-		if (n >= 4 && tmp[n - 4] == 'e' && tmp[n - 3] == '-' && tmp[n - 2] == '0') {
-			tmp[n - 2] = tmp[n - 1];
-			tmp[n - 1] = 0;
+	char tmp[64];
+	char *p = tmp;
+	if (signbit(f)) {
+		*p++ = '-';
+		f = -f;
+	}
+	uint64_t sig;
+	int32_t exp10;
+	dtoa_shortest(f, bits, &sig, &exp10);
+
+	char rev[24];
+	int nd = 0;
+	do {
+		rev[nd++] = (char)('0' + (sig % 10));
+		sig /= 10;
+	} while (sig);
+	char digits[24];
+	for (int i = 0; i < nd; i++)
+		digits[i] = rev[nd - 1 - i];
+
+	int32_t sci_exp = exp10 + nd - 1;
+	if (sci_exp < -6 || sci_exp >= 21) {
+		*p++ = digits[0];
+		if (nd > 1) {
+			*p++ = '.';
+			memcpy(p, digits + 1, (size_t)(nd - 1));
+			p += nd - 1;
 		}
+		*p++ = 'e';
+		int32_t ae;
+		if (sci_exp < 0) {
+			*p++ = '-';
+			ae = -sci_exp;
+		} else {
+			*p++ = '+';
+			ae = sci_exp;
+		}
+		/* encoding/json strips the leading zero from e-07..e-09 */
+		if (ae >= 100) {
+			*p++ = (char)('0' + ae / 100);
+			*p++ = (char)('0' + (ae / 10) % 10);
+			*p++ = (char)('0' + ae % 10);
+		} else if (ae >= 10) {
+			*p++ = (char)('0' + ae / 10);
+			*p++ = (char)('0' + ae % 10);
+		} else {
+			*p++ = (char)('0' + ae);
+		}
+	} else if (sci_exp < 0) {
+		*p++ = '0';
+		*p++ = '.';
+		for (int32_t i = 0; i < -sci_exp - 1; i++)
+			*p++ = '0';
+		memcpy(p, digits, (size_t)nd);
+		p += nd;
+	} else if (sci_exp + 1 >= nd) {
+		memcpy(p, digits, (size_t)nd);
+		p += nd;
+		for (int32_t i = 0; i < sci_exp + 1 - nd; i++)
+			*p++ = '0';
 	} else {
-		snprintf(tmp, sizeof tmp, "%.*g", prec, f);
-		if (strchr(tmp, 'e')) {
-			int dec = 0;
-			for (; dec < 40; dec++) {
-				char t2[96];
-				snprintf(t2, sizeof t2, "%.*f", dec, f);
-				if (strtod(t2, NULL) == strtod(tmp, NULL)) {
-					snprintf(tmp, sizeof tmp, "%s", t2);
-					break;
-				}
-			}
-		}
+		int32_t ipart = sci_exp + 1;
+		memcpy(p, digits, (size_t)ipart);
+		p += ipart;
+		*p++ = '.';
+		memcpy(p, digits + ipart, (size_t)(nd - ipart));
+		p += nd - ipart;
 	}
-	buf_append(out, tmp, strlen(tmp));
+	buf_append(out, tmp, (size_t)(p - tmp));
 }
 
 void json_u128(buf_t *out, uint64_t hi, uint64_t lo)
@@ -588,10 +703,10 @@ void dnode_json(const dnode *v, buf_t *out)
 	case T_UINT16:
 	case T_UINT32:
 	case T_UINT64:
-		buf_printf(out, "%llu", (unsigned long long)v->u);
+		buf_append_u64(out, v->u);
 		break;
 	case T_INT32:
-		buf_printf(out, "%lld", (long long)(int64_t)v->u);
+		buf_append_i64(out, (int64_t)v->u);
 		break;
 	case T_UINT128:
 		json_u128(out, v->u_hi, v->u);
@@ -615,7 +730,8 @@ void dnode_json(const dnode *v, buf_t *out)
 		buf_push(out, ']');
 		break;
 	case T_MAP: {
-		uint32_t *idx = dnode_sorted_pairs(v);
+		uint32_t stack[DNODE_SORT_STACK];
+		uint32_t *idx = dnode_sort_pairs(v, stack, DNODE_SORT_STACK);
 		buf_push(out, '{');
 		for (uint32_t i = 0; i < v->n; i++) {
 			if (i)
@@ -626,7 +742,8 @@ void dnode_json(const dnode *v, buf_t *out)
 			dnode_json(&v->items[2 * idx[i] + 1], out);
 		}
 		buf_push(out, '}');
-		free(idx);
+		if (idx != stack)
+			free(idx);
 		break;
 	}
 	}
@@ -1192,10 +1309,16 @@ static int verify_data_section(const mmdb_reader *r, ht64 *offsets)
 	if (verify_field_pointers(d, "data section", &starts) < 0)
 		goto out;
 	uint64_t missing = 0, bad = d->len;
+	if (offsets->has_zero) {
+		if (d->len == 0)
+			missing++;
+		else if (!bit_has(starts, 0))
+			bad = 0;
+	}
 	for (size_t i = 0; i < offsets->cap; i++) {
-		if (!(offsets->used[i >> 6] >> (i & 63) & 1))
-			continue;
 		uint64_t t = offsets->keys[i];
+		if (!t)
+			continue;
 		if (t >= d->len)
 			missing++;
 		else if (!bit_has(starts, t) && t < bad)

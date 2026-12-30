@@ -76,13 +76,15 @@ static int bw_write(bwriter *w, const void *p, size_t n)
 
 static inline uint64_t bw_pos(const bwriter *w) { return w->off + w->len; }
 
-static void put_varint(buf_t *b, u128 x)
+static inline size_t encode_varint(uint8_t *dst, u128 x)
 {
+	size_t n = 0;
 	while (x >= 0x80) {
-		buf_push(b, (uint8_t)(x | 0x80));
+		dst[n++] = (uint8_t)(x | 0x80);
 		x >>= 7;
 	}
-	buf_push(b, (uint8_t)x);
+	dst[n++] = (uint8_t)x;
+	return n;
 }
 
 typedef struct {
@@ -165,6 +167,9 @@ typedef struct {
 	uint64_t *offs; /* offs[i]: where record i starts; offs[n]: the end */
 	size_t n, cap;
 	buf_t rd;
+	uint8_t *rbuf; /* read-ahead window for mostly sequential write-pass reads */
+	uint64_t rbase;
+	size_t rlen;
 } store;
 
 static int store_add(store *s, const uint8_t *p, size_t n)
@@ -187,14 +192,52 @@ static int store_get(store *s, uint32_t id, mdec *out)
 		err_set("internal error: record %u is not in the store", id);
 		return -1;
 	}
-	if (s->w.len && bw_flush(&s->w) < 0)
-		return -1;
+	if (s->w.len) {
+		if (bw_flush(&s->w) < 0)
+			return -1;
+		s->rlen = 0;
+	}
 	uint64_t a = s->offs[id], b = s->offs[id + 1];
+	size_t need = (size_t)(b - a);
+	if (s->rbuf && a >= s->rbase && b <= s->rbase + s->rlen) {
+		out->buf = s->rbuf + (a - s->rbase);
+		out->len = need;
+		return 0;
+	}
+	if (need <= IO_BUF) {
+		if (!s->rbuf)
+			s->rbuf = xmalloc(IO_BUF);
+		uint64_t total = s->offs[s->n];
+		size_t want = total - a < IO_BUF ? (size_t)(total - a) : IO_BUF;
+		size_t got = 0;
+		while (got < want) {
+			ssize_t n = pread(s->fd, s->rbuf + got, want - got, (off_t)(a + got));
+			if (n <= 0) {
+				if (n < 0 && errno == EINTR)
+					continue;
+				if (n < 0) {
+					err_set("read the record store: %s", go_strerror(errno));
+					return -1;
+				}
+				break;
+			}
+			got += (size_t)n;
+		}
+		if (got < need) {
+			err_set("read the record store: short read");
+			return -1;
+		}
+		s->rbase = a;
+		s->rlen = got;
+		out->buf = s->rbuf;
+		out->len = need;
+		return 0;
+	}
 	s->rd.len = 0;
-	buf_grow(&s->rd, (size_t)(b - a) + 1);
+	buf_grow(&s->rd, need + 1);
 	size_t got = 0;
-	while (got < b - a) {
-		ssize_t n = pread(s->fd, s->rd.p + got, (size_t)(b - a) - got, (off_t)(a + got));
+	while (got < need) {
+		ssize_t n = pread(s->fd, s->rd.p + got, need - got, (off_t)(a + got));
 		if (n <= 0) {
 			if (n < 0 && errno == EINTR)
 				continue;
@@ -353,19 +396,18 @@ static int runs_spill(runset *rs)
 	}
 	rs->runs = xrealloc(rs->runs, (rs->nruns + 1) * sizeof *rs->runs);
 	rs->runs[rs->nruns].start = bw_pos(&rs->w);
-	buf_t v = {0};
 	u128 prev = 0;
 	int rc = 0;
 	for (size_t i = 0; i < rs->n && rc == 0; i++) {
-		v.len = 0;
-		put_varint(&v, rs->buf[i].start - prev);
-		put_varint(&v, rs->buf[i].end - rs->buf[i].start);
-		put_varint(&v, rs->buf[i].seq);
-		put_varint(&v, rs->buf[i].rec);
+		uint8_t raw[64];
+		size_t n = 0;
+		n += encode_varint(raw + n, rs->buf[i].start - prev);
+		n += encode_varint(raw + n, rs->buf[i].end - rs->buf[i].start);
+		n += encode_varint(raw + n, rs->buf[i].seq);
+		n += encode_varint(raw + n, rs->buf[i].rec);
 		prev = rs->buf[i].start;
-		rc = bw_write(&rs->w, v.p, v.len);
+		rc = bw_write(&rs->w, raw, n);
 	}
-	buf_free(&v);
 	rs->runs[rs->nruns++].end = bw_pos(&rs->w);
 	rs->n = 0;
 	return rc;
@@ -765,12 +807,12 @@ static int count_next(void *ctx, sw_segment *seg, bool *ok)
 	seg->end = end;
 	seg->start4 = seg->end4 = false;
 	seg->record = rec;
-	buf_t v = {0};
-	put_varint(&v, b->replay_first ? start : start - b->replay_prev);
-	put_varint(&v, end - start);
-	put_varint(&v, rec);
-	int rc = bw_write(&b->replay, v.p, v.len);
-	buf_free(&v);
+	uint8_t raw[48];
+	size_t n = 0;
+	n += encode_varint(raw + n, b->replay_first ? start : start - b->replay_prev);
+	n += encode_varint(raw + n, end - start);
+	n += encode_varint(raw + n, rec);
+	int rc = bw_write(&b->replay, raw, n);
 	b->replay_first = false;
 	b->replay_prev = end + 1;
 	b->pieces++;
@@ -1247,6 +1289,7 @@ done:
 		close(b.st.fd);
 	free(b.st.w.buf);
 	free(b.st.offs);
+	free(b.st.rbuf);
 	buf_free(&b.st.rd);
 	if (b.replay_fd >= 0)
 		close(b.replay_fd);

@@ -154,7 +154,7 @@ const dnode *column_value(const dnode *rec, const char *name)
 		if (k->n == n && memcmp(k->s, name, n) == 0)
 			return &rec->items[2 * i + 1];
 	}
-	return extract_field(rec, name);
+	return memchr(name, '.', n) ? extract_field(rec, name) : NULL;
 }
 
 void cell_text(const dnode *v, buf_t *out)
@@ -229,28 +229,34 @@ typedef struct {
 	bool extra;       /* the added key */
 } member;
 
-static int cmp_member(const void *a, const void *b)
+static int cmp_member_key(const member *x, const member *y)
 {
-	const member *x = a, *y = b;
 	size_t n = x->kn < y->kn ? x->kn : y->kn;
 	int c = n ? memcmp(x->k, y->k, n) : 0;
 	return c ? c : (x->kn < y->kn ? -1 : x->kn > y->kn);
 }
 
+static int cmp_member(const void *a, const void *b)
+{
+	return cmp_member_key(a, b);
+}
+
 void json_row(buf_t *out, const dnode *rec, const char *key, const char *val, const strlist *fields, bool pretty,
 	      size_t *at)
 {
-	size_t cap = (fields && fields->n ? fields->n : rec->kind == T_MAP ? rec->n : 1) + 1;
-	member *m = xcalloc(cap, sizeof *m);
+	size_t cap = (fields && fields->n ? fields->n : rec && rec->kind == T_MAP ? rec->n : 1) + 1;
+	member stack[32];
+	member *m = cap <= 32 ? stack : xmalloc(cap * sizeof *m);
 	size_t n = 0;
 	size_t klen = strlen(key);
 	m[n++] = (member){.k = (const uint8_t *)key, .kn = klen, .str = val ? val : "", .extra = true};
 	if (fields && fields->n) {
 		for (size_t i = 0; i < fields->n; i++) {
 			const char *f = fields->v[i];
-			if (strlen(f) == klen && memcmp(f, key, klen) == 0)
+			size_t flen = strlen(f);
+			if (flen == klen && memcmp(f, key, klen) == 0)
 				continue;
-			m[n++] = (member){.k = (const uint8_t *)f, .kn = strlen(f), .v = rec ? extract_field(rec, f) : NULL};
+			m[n++] = (member){.k = (const uint8_t *)f, .kn = flen, .v = rec ? extract_field(rec, f) : NULL};
 		}
 	} else if (rec && rec->kind == T_MAP) {
 		for (uint32_t i = 0; i < rec->n; i++) {
@@ -262,7 +268,19 @@ void json_row(buf_t *out, const dnode *rec, const char *key, const char *val, co
 	} else if (rec) {
 		m[n++] = (member){.k = (const uint8_t *)"value", .kn = 5, .v = rec};
 	}
-	qsort(m, n, sizeof *m, cmp_member);
+	if (n <= 32) {
+		for (size_t i = 1; i < n; i++) {
+			member tmp = m[i];
+			size_t j = i;
+			while (j > 0 && cmp_member_key(&m[j - 1], &tmp) > 0) {
+				m[j] = m[j - 1];
+				j--;
+			}
+			m[j] = tmp;
+		}
+	} else {
+		qsort(m, n, sizeof *m, cmp_member);
+	}
 	buf_push(out, '{');
 	for (size_t i = 0; i < n; i++) {
 		if (i)
@@ -285,5 +303,6 @@ void json_row(buf_t *out, const dnode *rec, const char *key, const char *val, co
 	if (pretty && n)
 		jw_newline(out, "", 0);
 	buf_push(out, '}');
-	free(m);
+	if (m != stack)
+		free(m);
 }

@@ -8,18 +8,15 @@
 #define MIN_CAP 1024
 
 static inline size_t slot_of(uint64_t h, size_t cap) { return (size_t)(((u128)h * cap) >> 64); }
-static inline bool is_used(const uint64_t *used, size_t i) { return used[i >> 6] >> (i & 63) & 1; }
-static inline void set_used(uint64_t *used, size_t i) { used[i >> 6] |= (uint64_t)1 << (i & 63); }
 static inline size_t next_slot(size_t i, size_t cap) { return i + 1 == cap ? 0 : i + 1; }
 
-static uint64_t key16_hash(const uint8_t *k)
+static inline void load_key16(const uint8_t *k, uint64_t *k0, uint64_t *k1)
 {
-	uint64_t h;
-	memcpy(&h, k, 8);
-	return h;
+	memcpy(k0, k, 8);
+	memcpy(k1, k + 8, 8);
 }
 
-static uint64_t mix64(uint64_t x)
+static inline uint64_t mix64(uint64_t x)
 {
 	x += 0x9e3779b97f4a7c15ULL;
 	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -34,35 +31,34 @@ static size_t grown(size_t cap) { return cap < MIN_CAP ? MIN_CAP : cap + cap / 2
 static void ht16_alloc(ht16 *t, size_t cap)
 {
 	t->cap = cap;
-	t->len = 0;
-	t->keys = xmalloc(cap * 16);
-	t->vals = xmalloc(cap * sizeof *t->vals);
-	t->used = xcalloc((cap + 63) / 64, sizeof *t->used);
+	t->slots = xcalloc(cap, sizeof *t->slots);
 }
 
 void ht16_init(ht16 *t) { memset(t, 0, sizeof *t); }
 
 void ht16_free(ht16 *t)
 {
-	free(t->keys);
-	free(t->vals);
-	free(t->used);
+	free(t->slots);
 	memset(t, 0, sizeof *t);
 }
 
-static size_t ht16_find(const ht16 *t, const uint8_t *key, bool *found)
+static inline size_t ht16_find(const ht16 *t, uint64_t k0, uint64_t k1, bool *found)
 {
-	size_t i = slot_of(key16_hash(key), t->cap);
+	size_t cap = t->cap;
+	size_t i = slot_of(k0, cap);
+	const ht16_slot *slots = t->slots;
 	for (;;) {
-		if (!is_used(t->used, i)) {
+		uint64_t s0, s1;
+		load_key16(slots[i].key, &s0, &s1);
+		if ((s0 | s1) == 0) {
 			*found = false;
 			return i;
 		}
-		if (memcmp(t->keys + i * 16, key, 16) == 0) {
+		if (s0 == k0 && s1 == k1) {
 			*found = true;
 			return i;
 		}
-		i = next_slot(i, t->cap);
+		i = next_slot(i, cap);
 	}
 }
 
@@ -70,55 +66,83 @@ static void ht16_rehash_to(ht16 *t, size_t cap)
 {
 	ht16 old = *t;
 	ht16_alloc(t, cap);
+	t->has_zero = old.has_zero;
+	t->zero_val = old.zero_val;
+	t->len = old.has_zero ? 1 : 0;
+	ht16_slot *slots = t->slots;
 	for (size_t i = 0; i < old.cap; i++) {
-		if (!is_used(old.used, i))
+		uint64_t k0, k1;
+		load_key16(old.slots[i].key, &k0, &k1);
+		if ((k0 | k1) == 0)
 			continue;
-		bool found;
-		size_t j = ht16_find(t, old.keys + i * 16, &found);
-		memcpy(t->keys + j * 16, old.keys + i * 16, 16);
-		t->vals[j] = old.vals[i];
-		set_used(t->used, j);
+		size_t j = slot_of(k0, cap);
+		for (;;) {
+			uint64_t s0, s1;
+			load_key16(slots[j].key, &s0, &s1);
+			if ((s0 | s1) == 0)
+				break;
+			j = next_slot(j, cap);
+		}
+		slots[j] = old.slots[i];
 		t->len++;
 	}
-	free(old.keys);
-	free(old.vals);
-	free(old.used);
+	free(old.slots);
 }
 
 bool ht16_get(const ht16 *t, const uint8_t key[16], uint32_t *val)
 {
+	uint64_t k0, k1;
+	load_key16(key, &k0, &k1);
+	if ((k0 | k1) == 0) {
+		if (t->has_zero)
+			*val = t->zero_val;
+		return t->has_zero;
+	}
 	if (!t->cap)
 		return false;
 	bool found;
-	size_t i = ht16_find(t, key, &found);
+	size_t i = ht16_find(t, k0, k1, &found);
 	if (found)
-		*val = t->vals[i];
+		*val = t->slots[i].val;
 	return found;
 }
 
 bool ht16_get_or_put(ht16 *t, const uint8_t key[16], uint32_t val, uint32_t *out)
 {
+	uint64_t k0, k1;
+	load_key16(key, &k0, &k1);
+	if ((k0 | k1) == 0) {
+		if (t->has_zero) {
+			*out = t->zero_val;
+			return true;
+		}
+		t->has_zero = true;
+		t->zero_val = val;
+		t->len++;
+		*out = val;
+		return false;
+	}
 	if (!t->cap)
 		ht16_alloc(t, MIN_CAP);
 	bool found;
-	size_t i = ht16_find(t, key, &found);
+	size_t i = ht16_find(t, k0, k1, &found);
 	if (found) {
-		*out = t->vals[i];
+		*out = t->slots[i].val;
 		return true;
 	}
-	memcpy(t->keys + i * 16, key, 16);
-	t->vals[i] = val;
-	set_used(t->used, i);
+	memcpy(t->slots[i].key, key, 16);
+	t->slots[i].val = val;
 	t->len++;
 	*out = val;
-	if (t->len * 5 > t->cap * 4)
+	size_t used = t->len - (size_t)t->has_zero;
+	if (used * 4 > t->cap * 3)
 		ht16_rehash_to(t, grown(t->cap));
 	return false;
 }
 
 void ht16_reserve(ht16 *t, size_t n)
 {
-	size_t cap = n + n / 4 + 1;
+	size_t cap = n + n / 3 + 1;
 	if (cap > t->cap)
 		ht16_rehash_to(t, cap < MIN_CAP ? MIN_CAP : cap);
 }
@@ -128,10 +152,8 @@ void ht16_reserve(ht16 *t, size_t n)
 static void ht64_alloc(ht64 *t, size_t cap)
 {
 	t->cap = cap;
-	t->len = 0;
-	t->keys = xmalloc(cap * sizeof *t->keys);
+	t->keys = xcalloc(cap, sizeof *t->keys);
 	t->vals = xmalloc(cap * sizeof *t->vals);
-	t->used = xcalloc((cap + 63) / 64, sizeof *t->used);
 }
 
 void ht64_init(ht64 *t) { memset(t, 0, sizeof *t); }
@@ -140,23 +162,25 @@ void ht64_free(ht64 *t)
 {
 	free(t->keys);
 	free(t->vals);
-	free(t->used);
 	memset(t, 0, sizeof *t);
 }
 
-static size_t ht64_find(const ht64 *t, uint64_t key, bool *found)
+static inline size_t ht64_find(const ht64 *t, uint64_t key, bool *found)
 {
-	size_t i = slot_of(mix64(key), t->cap);
+	size_t cap = t->cap;
+	size_t i = slot_of(mix64(key), cap);
+	const uint64_t *keys = t->keys;
 	for (;;) {
-		if (!is_used(t->used, i)) {
+		uint64_t k = keys[i];
+		if (k == 0) {
 			*found = false;
 			return i;
 		}
-		if (t->keys[i] == key) {
+		if (k == key) {
 			*found = true;
 			return i;
 		}
-		i = next_slot(i, t->cap);
+		i = next_slot(i, cap);
 	}
 }
 
@@ -164,32 +188,42 @@ static void ht64_rehash_to(ht64 *t, size_t cap)
 {
 	ht64 old = *t;
 	ht64_alloc(t, cap);
+	t->has_zero = old.has_zero;
+	t->zero_val = old.zero_val;
+	t->len = old.has_zero ? 1 : 0;
+	uint64_t *keys = t->keys;
+	uint32_t *vals = t->vals;
 	for (size_t i = 0; i < old.cap; i++) {
-		if (!is_used(old.used, i))
+		uint64_t k = old.keys[i];
+		if (k == 0)
 			continue;
-		bool found;
-		size_t j = ht64_find(t, old.keys[i], &found);
-		t->keys[j] = old.keys[i];
-		t->vals[j] = old.vals[i];
-		set_used(t->used, j);
+		size_t j = slot_of(mix64(k), cap);
+		while (keys[j] != 0)
+			j = next_slot(j, cap);
+		keys[j] = k;
+		vals[j] = old.vals[i];
 		t->len++;
 	}
 	free(old.keys);
 	free(old.vals);
-	free(old.used);
 }
 
 static void ht64_rehash(ht64 *t) { ht64_rehash_to(t, grown(t->cap)); }
 
 void ht64_reserve(ht64 *t, size_t n)
 {
-	size_t cap = n + n / 4 + 1;
+	size_t cap = n + n / 3 + 1;
 	if (cap > t->cap)
 		ht64_rehash_to(t, cap < MIN_CAP ? MIN_CAP : cap);
 }
 
 bool ht64_get(const ht64 *t, uint64_t key, uint32_t *val)
 {
+	if (key == 0) {
+		if (t->has_zero)
+			*val = t->zero_val;
+		return t->has_zero;
+	}
 	if (!t->cap)
 		return false;
 	bool found;
@@ -201,6 +235,17 @@ bool ht64_get(const ht64 *t, uint64_t key, uint32_t *val)
 
 bool ht64_get_or_put(ht64 *t, uint64_t key, uint32_t val, uint32_t *out)
 {
+	if (key == 0) {
+		if (t->has_zero) {
+			*out = t->zero_val;
+			return true;
+		}
+		t->has_zero = true;
+		t->zero_val = val;
+		t->len++;
+		*out = val;
+		return false;
+	}
 	if (!t->cap)
 		ht64_alloc(t, MIN_CAP);
 	bool found;
@@ -211,10 +256,10 @@ bool ht64_get_or_put(ht64 *t, uint64_t key, uint32_t val, uint32_t *out)
 	}
 	t->keys[i] = key;
 	t->vals[i] = val;
-	set_used(t->used, i);
 	t->len++;
 	*out = val;
-	if (t->len * 5 > t->cap * 4)
+	size_t used = t->len - (size_t)t->has_zero;
+	if (used * 4 > t->cap * 3)
 		ht64_rehash(t);
 	return false;
 }
