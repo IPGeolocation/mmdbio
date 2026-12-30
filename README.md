@@ -1,8 +1,12 @@
-# mmdbio
+# mmdbio: Command-Line Tool for MMDB Files
+
+<div id="mmdbio"></div>
 
 mmdbio is a command-line tool for MMDB files. Use it to look up IP
 addresses, export data, compare two files, check a file, make a file smaller,
 and build your own MMDB file from CSV or JSON.
+
+An MMDB file is a binary database made for fast IP lookups. It links IP ranges to records through a search tree.
 
 Read [how we made one of our largest MMDB builds about 60x faster with about 85x less memory](https://ipgeolocation.io/blog/how-we-rebuilt-our-mmdb-pipeline)
 with mmdbio v2.0.0.
@@ -10,6 +14,8 @@ with mmdbio v2.0.0.
 It is one program with nothing else to install, for Linux, macOS, Windows and
 the BSDs. It replaces the older Go version of mmdbio, and all the old
 commands and options still work.
+
+To try it on real data, download a free MMDB sample from the [Geo Standard](https://ipgeolocation.io/geo-standard-databases.html), [Geo Advanced](https://ipgeolocation.io/geo-advance-databases.html) or [Security Pro](https://ipgeolocation.io/security-pro-databases.html) page. The [IP database documentation](https://ipgeolocation.io/documentation/databases.html) lists the fields in each file, and the [DuckDB guide](https://ipgeolocation.io/documentation/duckdb-integration) shows how to query MMDB files with SQL.
 
 ## Install
 
@@ -166,7 +172,7 @@ of a nested field.
 
 #### Details from a second file
 
-```text
+```text title="Input files"
 ranges.csv:       start_ip,end_ip,asn_id
 asn-details.csv:  id,asn,name,country
 ```
@@ -464,7 +470,7 @@ mmdbio import --config build.json --var root=/data/samples
 ```
 
 Paths are relative to the config file. Keys starting with `_` are notes.
-`examples/import-config.json` shows most keys.
+[`examples/import-config.json`](https://github.com/IPGeolocation/mmdbio/blob/main/examples/import-config.json) shows most keys.
 
 | Key | Same as |
 | --- | --- |
@@ -572,8 +578,8 @@ if (mmdbio_open("city.mmdb", &db) == 0) {
 cc -Iinclude my.c build/libmmdbio.a -lm    # add -lpsapi on Windows
 ```
 
-`include/mmdbio.h` lists every function, and `examples/lib_example.c` is a
-working example.
+[`include/mmdbio.h`](https://github.com/IPGeolocation/mmdbio/blob/main/include/mmdbio.h) lists every function, and
+[`examples/lib_example.c`](https://github.com/IPGeolocation/mmdbio/blob/main/examples/lib_example.c) is a working example.
 
 ## Upgrading from the Go version
 
@@ -599,10 +605,9 @@ make test            # run the tests (needs python3)
 ```
 
 `build-release.sh` also shows how to cross-compile for 32-bit, ARM and
-Windows. Pushing a tag like `v2.0.0` publishes a release; a tag with a hyphen,
-like `v2.0.0-rc.1`, is a pre-release.
+Windows.
 
 ## License
 
-Apache License 2.0; see `LICENSE`. The included zlib is under the zlib
-license (`third_party/zlib/LICENSE`).
+Apache License 2.0; see [`LICENSE`](https://github.com/IPGeolocation/mmdbio/blob/main/LICENSE). The included zlib is under the zlib
+license ([`third_party/zlib/LICENSE`](https://github.com/IPGeolocation/mmdbio/blob/main/third_party/zlib/LICENSE)).
