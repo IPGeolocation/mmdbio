@@ -178,25 +178,24 @@ int sw_intern(sw_records *r, const uint8_t *key, size_t keylen, sw_value_fn fn, 
 	uint8_t h[16];
 	sha256_16(key, keylen, h);
 	uint32_t id;
+	if (!r->frozen && r->n < UINT32_MAX) {
+		if (!ht16_get_or_put(&r->ids, h, (uint32_t)r->n, &id)) {
+			if (r->n == r->cap) {
+				r->cap = r->cap ? r->cap * 2 : 1024;
+				r->offsets = xrealloc(r->offsets, r->cap * sizeof *r->offsets);
+			}
+			r->offsets[r->n++] = SW_NOT_ENCODED;
+		}
+		*idp = id;
+		return 0;
+	}
 	if (!ht16_get(&r->ids, h, &id)) {
 		if (r->frozen) {
 			err_set("record not seen in the counting pass; the input changed between passes");
 			return -1;
 		}
-		if (r->n == UINT32_MAX) {
-			err_set("too many unique records");
-			return -1;
-		}
-		id = (uint32_t)r->n;
-		uint32_t dummy;
-		ht16_get_or_put(&r->ids, h, id, &dummy);
-		if (r->n == r->cap) {
-			r->cap = r->cap ? r->cap * 2 : 1024;
-			r->offsets = xrealloc(r->offsets, r->cap * sizeof *r->offsets);
-		}
-		r->offsets[r->n++] = SW_NOT_ENCODED;
-		*idp = id;
-		return 0;
+		err_set("too many unique records");
+		return -1;
 	}
 	if (sw_pending(r, id) && sw_supply(r, id, fn, ctx) < 0)
 		return -1;

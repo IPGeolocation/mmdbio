@@ -142,14 +142,31 @@ const char *fmt_ip(u128 ip, bool is4, char out[64])
 
 const char *fmt_net(u128 ip, int bits, char out[80])
 {
-	char a[64];
+	int pbits;
 	if ((ip >> 32) == 0 && bits >= 96) {
-		fmt_ipv4(a, (uint32_t)ip);
-		snprintf(out, 80, "%s/%d", a, bits - 96);
+		fmt_ipv4(out, (uint32_t)ip);
+		pbits = bits - 96;
 	} else {
-		fmt_ipv6(a, ip);
-		snprintf(out, 80, "%s/%d", a, bits);
+		fmt_ipv6(out, ip);
+		pbits = bits;
 	}
+	char *p = out + strlen(out);
+	*p++ = '/';
+	if (pbits < 0) {
+		*p++ = '-';
+		pbits = -pbits;
+	}
+	if (pbits >= 100) {
+		*p++ = (char)('0' + pbits / 100);
+		*p++ = (char)('0' + (pbits / 10) % 10);
+		*p++ = (char)('0' + pbits % 10);
+	} else if (pbits >= 10) {
+		*p++ = (char)('0' + pbits / 10);
+		*p++ = (char)('0' + pbits % 10);
+	} else {
+		*p++ = (char)('0' + pbits);
+	}
+	*p = 0;
 	return out;
 }
 

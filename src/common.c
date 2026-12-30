@@ -92,6 +92,40 @@ void buf_append(buf_t *b, const void *data, size_t n)
 	b->len += n;
 }
 
+void buf_append_u64(buf_t *b, uint64_t v)
+{
+	static const char d2[201] =
+		"0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849"
+		"5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+	char tmp[24];
+	char *p = tmp + sizeof tmp;
+	while (v >= 100) {
+		uint64_t q = v / 100;
+		size_t r = (size_t)(v - q * 100) * 2;
+		*--p = d2[r + 1];
+		*--p = d2[r];
+		v = q;
+	}
+	if (v >= 10) {
+		size_t r = (size_t)v * 2;
+		*--p = d2[r + 1];
+		*--p = d2[r];
+	} else {
+		*--p = (char)('0' + v);
+	}
+	buf_append(b, p, (size_t)(tmp + sizeof tmp - p));
+}
+
+void buf_append_i64(buf_t *b, int64_t v)
+{
+	if (v < 0) {
+		buf_push(b, '-');
+		buf_append_u64(b, (uint64_t)0 - (uint64_t)v);
+		return;
+	}
+	buf_append_u64(b, (uint64_t)v);
+}
+
 void buf_printf(buf_t *b, const char *fmt, ...)
 {
 	va_list ap;
@@ -199,20 +233,44 @@ void go_quote(buf_t *out, const uint8_t *s, size_t n)
 	buf_push(out, '"');
 }
 
+static char *put_u8_dec(char *p, unsigned v)
+{
+	if (v >= 100) {
+		*p++ = (char)('0' + v / 100);
+		v %= 100;
+		*p++ = (char)('0' + v / 10);
+		*p++ = (char)('0' + v % 10);
+	} else if (v >= 10) {
+		*p++ = (char)('0' + v / 10);
+		*p++ = (char)('0' + v % 10);
+	} else {
+		*p++ = (char)('0' + v);
+	}
+	return p;
+}
+
 void fmt_ipv4(char out[16], uint32_t v)
 {
-	snprintf(out, 16, "%u.%u.%u.%u", v >> 24, (v >> 16) & 255, (v >> 8) & 255, v & 255);
+	char *p = out;
+	p = put_u8_dec(p, (v >> 24) & 255);
+	*p++ = '.';
+	p = put_u8_dec(p, (v >> 16) & 255);
+	*p++ = '.';
+	p = put_u8_dec(p, (v >> 8) & 255);
+	*p++ = '.';
+	p = put_u8_dec(p, v & 255);
+	*p = 0;
 }
 
 void fmt_ipv6(char out[64], u128 v)
 {
+	static const char hex[] = "0123456789abcdef";
 	uint16_t g[8];
 	for (int i = 0; i < 8; i++)
 		g[i] = (uint16_t)(v >> (112 - 16 * i));
 	if (g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xffff) {
-		char v4[16];
-		fmt_ipv4(v4, (uint32_t)v);
-		snprintf(out, 64, "::ffff:%s", v4);
+		memcpy(out, "::ffff:", 7);
+		fmt_ipv4(out + 7, (uint32_t)v);
 		return;
 	}
 	int zs = 255, ze = 255;
@@ -236,7 +294,14 @@ void fmt_ipv6(char out[64], u128 v)
 		} else if (i > 0) {
 			out[o++] = ':';
 		}
-		o += snprintf(out + o, (size_t)(64 - o), "%x", g[i]);
+		uint16_t x = g[i];
+		if (x >= 0x1000)
+			out[o++] = hex[x >> 12];
+		if (x >= 0x100)
+			out[o++] = hex[(x >> 8) & 15];
+		if (x >= 0x10)
+			out[o++] = hex[(x >> 4) & 15];
+		out[o++] = hex[x & 15];
 	}
 	out[o] = 0;
 }

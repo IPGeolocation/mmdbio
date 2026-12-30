@@ -156,8 +156,29 @@ int js_string(jstream *j, const char **s, size_t *n)
 {
 	if (getb(j) != '"')
 		return fail(j, "expected a string");
+	/* Fast path: plain unescaped string wholly within the current buffer. */
 	buf_t *b = &j->tmp;
 	b->len = 0;
+	if (j->pos < j->len) {
+		size_t start = j->pos;
+		const uint8_t *buf = j->buf;
+		size_t len = j->len;
+		while (j->pos < len) {
+			uint8_t c = buf[j->pos];
+			if (c == '"') {
+				size_t slen = j->pos - start;
+				j->pos++;
+				*s = arena_copy(j->a, buf + start, slen);
+				*n = slen;
+				return 0;
+			}
+			if (c == '\\' || c < 0x20)
+				break;
+			j->pos++;
+		}
+		if (j->pos > start)
+			buf_append(b, buf + start, j->pos - start);
+	}
 	for (;;) {
 		/* copy a run of plain bytes at once */
 		if (j->pos < j->len) {
@@ -287,20 +308,44 @@ static int literal(jstream *j, const char *word)
 	return 0;
 }
 
+#define MEMBERS_STACK 8
+
 typedef struct {
 	jnode *v;
 	const char **k;
 	size_t *kl;
 	size_t n, cap;
+	jnode sv[MEMBERS_STACK];
+	const char *sk[MEMBERS_STACK];
+	size_t skl[MEMBERS_STACK];
 } members;
+
+static inline void members_init(members *m)
+{
+	m->v = m->sv;
+	m->k = m->sk;
+	m->kl = m->skl;
+	m->n = 0;
+	m->cap = MEMBERS_STACK;
+}
 
 static void members_push(members *m, const char *k, size_t kl, const jnode *v)
 {
 	if (m->n == m->cap) {
-		m->cap = m->cap ? m->cap * 2 : 8;
-		m->v = xrealloc(m->v, m->cap * sizeof *m->v);
-		m->k = xrealloc(m->k, m->cap * sizeof *m->k);
-		m->kl = xrealloc(m->kl, m->cap * sizeof *m->kl);
+		size_t ncap = m->cap * 2;
+		if (m->v == m->sv) {
+			m->v = xmalloc(ncap * sizeof *m->v);
+			m->k = xmalloc(ncap * sizeof *m->k);
+			m->kl = xmalloc(ncap * sizeof *m->kl);
+			memcpy(m->v, m->sv, m->n * sizeof *m->v);
+			memcpy(m->k, m->sk, m->n * sizeof *m->k);
+			memcpy(m->kl, m->skl, m->n * sizeof *m->kl);
+		} else {
+			m->v = xrealloc(m->v, ncap * sizeof *m->v);
+			m->k = xrealloc(m->k, ncap * sizeof *m->k);
+			m->kl = xrealloc(m->kl, ncap * sizeof *m->kl);
+		}
+		m->cap = ncap;
 	}
 	m->v[m->n] = *v;
 	m->k[m->n] = k;
@@ -322,9 +367,11 @@ static void members_done(jstream *j, members *m, jnode *out, bool object)
 			memcpy(out->klens, m->kl, sizeof *out->klens * m->n);
 		}
 	}
-	free(m->v);
-	free(m->k);
-	free(m->kl);
+	if (m->v != m->sv) {
+		free(m->v);
+		free(m->k);
+		free(m->kl);
+	}
 }
 
 static int object_members(jstream *j, members *m)
@@ -353,7 +400,8 @@ static int object_members(jstream *j, members *m)
 
 int js_object_rest(jstream *j, const char *key, size_t klen, const jnode *first, jnode *out)
 {
-	members m = {0};
+	members m;
+	members_init(&m);
 	members_push(&m, key, klen, first);
 	memset(out, 0, sizeof *out);
 	out->type = JN_OBJ;
@@ -379,7 +427,8 @@ int js_value(jstream *j, jnode *out)
 	case '{': {
 		getb(j);
 		out->type = JN_OBJ;
-		members m = {0};
+		members m;
+		members_init(&m);
 		if (js_peek(j) == '}') {
 			getb(j);
 		} else {
@@ -403,7 +452,8 @@ int js_value(jstream *j, jnode *out)
 	case '[': {
 		getb(j);
 		out->type = JN_ARR;
-		members m = {0};
+		members m;
+		members_init(&m);
 		if (js_peek(j) == ']') {
 			getb(j);
 		} else {

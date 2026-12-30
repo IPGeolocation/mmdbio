@@ -1,6 +1,7 @@
 /* Open-addressing hash tables with linear probing. Capacity grows by half
- * when the table is 80% full, so memory stays near 20 bytes per entry for
- * 16-byte keys. */
+ * when the table is 75% full, so memory stays compact while keeping probe
+ * chains short. Empty slots are marked by an all-zero key, with the zero key
+ * itself tracked out of band, eliminating the separate occupancy bitmap. */
 #ifndef HASHTAB_H
 #define HASHTAB_H
 
@@ -8,12 +9,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* 16-byte keys that are already uniform (SHA-256 prefixes) -> uint32. */
 typedef struct {
-	uint8_t *keys;
-	uint32_t *vals;
-	uint64_t *used;
+	uint8_t key[16];
+	uint32_t val;
+} ht16_slot;
+
+/* 16-byte keys that are already uniform (SHA-256 / SipHash-128) -> uint32. */
+typedef struct {
+	ht16_slot *slots;
 	size_t cap, len;
+	uint32_t zero_val;
+	bool has_zero;
 } ht16;
 
 void ht16_init(ht16 *t);
@@ -30,8 +36,9 @@ void ht16_reserve(ht16 *t, size_t n);
 typedef struct {
 	uint64_t *keys;
 	uint32_t *vals;
-	uint64_t *used;
 	size_t cap, len;
+	uint32_t zero_val;
+	bool has_zero;
 } ht64;
 
 void ht64_init(ht64 *t);

@@ -3,18 +3,24 @@
  * the JSON writer, CSV/TSV cells and rows, the prefix a lookup reports, and
  * the random address stream. Prints failures and a "N passed, M failed"
  * line; exits 1 on any failure. */
+#include <float.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "cmds.h"
+#include "dtoa.h"
 #include "flags.h"
+#include "hashtab.h"
 #include "jsonw.h"
 #include "mmdb_enc.h"
 #include "netaddr.h"
 #include "rows.h"
+#include "sha256.h"
 #include "shrink.h"
 #include "tabular.h"
 #include "tmpl.h"
+#include "utf8.h"
 
 static int passed, failed;
 
@@ -144,6 +150,131 @@ static void test_numbers(void)
 	go_sprint(&f, &s);
 	CHECK(strcmp(buf_cstr(&s), "0.1") == 0, "float32 0.1 = %s", s.p);
 	buf_free(&s);
+
+	/* Edge-case doubles: -0, NaN, +/-Inf, subnormals, extremes, thresholds */
+	struct {
+		double f;
+		const char *sprint, *json;
+	} edges[] = {
+		{-0.0, "-0", "-0"},
+		{NAN, "NaN", "null"},
+		{INFINITY, "+Inf", "null"},
+		{-INFINITY, "-Inf", "null"},
+		{1e-6, "1e-06", "0.000001"},
+		{1e-8, "1e-08", "1e-8"},
+		{1e-9, "1e-09", "1e-9"},
+		{1e-10, "1e-10", "1e-10"},
+		{1e-100, "1e-100", "1e-100"},
+		{1e100, "1e+100", "1e+100"},
+		{DBL_TRUE_MIN, "5e-324", "5e-324"},
+		{-DBL_TRUE_MIN, "-5e-324", "-5e-324"},
+		{DBL_MIN, "2.2250738585072014e-308", "2.2250738585072014e-308"},
+		{DBL_MAX, "1.7976931348623157e+308", "1.7976931348623157e+308"},
+		{-DBL_MAX, "-1.7976931348623157e+308", "-1.7976931348623157e+308"},
+		{nextafter(1e-6, 0.0), "9.999999999999997e-07", "9.999999999999997e-7"},
+		{nextafter(1e21, 0.0), "9.999999999999999e+20", "999999999999999900000"},
+	};
+	for (size_t i = 0; i < sizeof edges / sizeof edges[0]; i++) {
+		dnode d = {.kind = T_DOUBLE, .f = edges[i].f};
+		buf_t sp = {0}, js = {0};
+		go_sprint(&d, &sp);
+		json_float(&js, edges[i].f, 64);
+		CHECK(strcmp(buf_cstr(&sp), edges[i].sprint) == 0, "edge sprint[%zu] = %s, want %s", i, sp.p, edges[i].sprint);
+		CHECK(strcmp(buf_cstr(&js), edges[i].json) == 0, "edge json[%zu] = %s, want %s", i, js.p, edges[i].json);
+		buf_free(&sp);
+		buf_free(&js);
+	}
+
+	/* Edge-case float32 values */
+	struct {
+		float f;
+		const char *json;
+	} f32_edges[] = {
+		{0.0f, "0"},
+		{-0.0f, "-0"},
+		{0.1f, "0.1"},
+		{1e-6f, "0.000001"},
+		{1e-7f, "1e-7"},
+		{1e20f, "100000000000000000000"},
+		{1e21f, "1e+21"},
+		{FLT_TRUE_MIN, "1e-45"},
+		{FLT_MIN, "1.1754944e-38"},
+		{FLT_MAX, "3.4028235e+38"},
+		{-FLT_MAX, "-3.4028235e+38"},
+	};
+	for (size_t i = 0; i < sizeof f32_edges / sizeof f32_edges[0]; i++) {
+		buf_t js = {0};
+		json_float(&js, (double)f32_edges[i].f, 32);
+		CHECK(strcmp(buf_cstr(&js), f32_edges[i].json) == 0, "f32 json[%zu] = %s, want %s", i, js.p,
+		      f32_edges[i].json);
+		buf_free(&js);
+	}
+
+	/* Deterministic PRNG round-trip + shortest-representation check (f64 & f32) */
+	rng r;
+	rng_seed(&r, 0xfeedfaceULL);
+	bool f64_ok = true, f32_ok = true;
+	buf_t jb = {0};
+	for (int i = 0; i < 5000; i++) {
+		uint64_t b64 = rng_next(&r);
+		double v;
+		memcpy(&v, &b64, 8);
+		jb.len = 0;
+		json_float(&jb, v, 64);
+		const char *txt = buf_cstr(&jb);
+		if (isnan(v) || isinf(v)) {
+			if (strcmp(txt, "null") != 0)
+				f64_ok = false;
+		} else {
+			char *end = NULL;
+			double back = strtod(txt, &end);
+			if (*end != 0 || back != v || (v == 0.0 && signbit(back) != signbit(v)))
+				f64_ok = false;
+			if (v != 0.0) {
+				uint64_t sig;
+				int32_t exp10;
+				dtoa_shortest(fabs(v), 64, &sig, &exp10);
+				if (sig >= 10) {
+					char t1[64], t2[64];
+					snprintf(t1, sizeof t1, "%llue%d", (unsigned long long)(sig / 10), (int)(exp10 + 1));
+					snprintf(t2, sizeof t2, "%llue%d", (unsigned long long)(sig / 10 + 1), (int)(exp10 + 1));
+					if (strtod(t1, NULL) == fabs(v) || strtod(t2, NULL) == fabs(v))
+						f64_ok = false;
+				}
+			}
+		}
+
+		uint32_t b32 = (uint32_t)rng_next(&r);
+		float vf;
+		memcpy(&vf, &b32, 4);
+		jb.len = 0;
+		json_float(&jb, (double)vf, 32);
+		txt = buf_cstr(&jb);
+		if (isnan(vf) || isinf(vf)) {
+			if (strcmp(txt, "null") != 0)
+				f32_ok = false;
+		} else {
+			char *end = NULL;
+			float back = strtof(txt, &end);
+			if (*end != 0 || back != vf || (vf == 0.0f && signbit(back) != signbit(vf)))
+				f32_ok = false;
+			if (vf != 0.0f) {
+				uint64_t sig;
+				int32_t exp10;
+				dtoa_shortest(fabs((double)vf), 32, &sig, &exp10);
+				if (sig >= 10) {
+					char t1[64], t2[64];
+					snprintf(t1, sizeof t1, "%llue%d", (unsigned long long)(sig / 10), (int)(exp10 + 1));
+					snprintf(t2, sizeof t2, "%llue%d", (unsigned long long)(sig / 10 + 1), (int)(exp10 + 1));
+					if (strtof(t1, NULL) == fabsf(vf) || strtof(t2, NULL) == fabsf(vf))
+						f32_ok = false;
+				}
+			}
+		}
+	}
+	buf_free(&jb);
+	CHECK(f64_ok, "5000 random f64 shortest round-trip");
+	CHECK(f32_ok, "5000 random f32 shortest round-trip");
 }
 
 static void test_flags(void)
@@ -500,11 +631,225 @@ static void test_rng(void)
 	CHECK(rng_next(&a) != rng_next(&b), "another seed, another stream");
 }
 
+static void test_json_string(void)
+{
+	struct {
+		const char *in;
+		size_t len;
+		const char *want;
+	} cases[] = {
+		{"", 0, "\"\""},
+		{"plain ASCII 123!", 16, "\"plain ASCII 123!\""},
+		{"a\"b\\c\n\r\t\b\f", 10, "\"a\\\"b\\\\c\\n\\r\\t\\b\\f\""},
+		{"<tag>&\x01\x1f\x7f", 9, "\"\\u003ctag\\u003e\\u0026\\u0001\\u001f\x7f\""},
+		{"caf\xc3\xa9", 5, "\"caf\xc3\xa9\""},
+		{"a\xe2\x80\xa8\xe2\x80\xa9z", 8, "\"a\\u2028\\u2029z\""},
+		{"bad\xff" "byte", 8, "\"bad\\ufffdbyte\""},
+	};
+	buf_t out = {0};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+		out.len = 0;
+		json_string(&out, (const uint8_t *)cases[i].in, cases[i].len);
+		CHECK(strcmp(buf_cstr(&out), cases[i].want) == 0, "json_string[%zu] = %s, want %s", i, out.p,
+		      cases[i].want);
+	}
+	buf_free(&out);
+}
+
+static void test_map_sort(void)
+{
+	/* Sizes below, at, and above DNODE_SORT_STACK (32) */
+	static const uint32_t sizes[] = {0, 1, 5, 32, 33, 64};
+	for (size_t si = 0; si < sizeof sizes / sizeof sizes[0]; si++) {
+		uint32_t n = sizes[si];
+		char keys[64][16];
+		dnode items[128];
+		memset(items, 0, sizeof items);
+		/* Insert in reverse order to exercise every swap path */
+		for (uint32_t i = 0; i < n; i++) {
+			uint32_t k = n - 1 - i;
+			snprintf(keys[i], sizeof keys[i], "k%02u", (unsigned)k);
+			items[2 * i] = (dnode){.kind = T_STRING, .s = (const uint8_t *)keys[i], .n = 3};
+			items[2 * i + 1] = (dnode){.kind = T_UINT32, .u = k};
+		}
+		dnode m = {.kind = T_MAP, .n = n, .items = items};
+		uint32_t stack[DNODE_SORT_STACK];
+		uint32_t *idx = dnode_sort_pairs(&m, stack, DNODE_SORT_STACK);
+		bool used_stack = (idx == stack);
+		CHECK(used_stack == (n <= DNODE_SORT_STACK), "map sort[%u] stack usage", n);
+		bool sorted = true;
+		for (uint32_t i = 0; i < n; i++) {
+			if (items[2 * idx[i] + 1].u != i)
+				sorted = false;
+		}
+		CHECK(sorted, "map sort[%u] order", n);
+		if (idx != stack)
+			free(idx);
+
+		buf_t js = {0}, jr = {0};
+		dnode_json(&m, &js);
+		size_t at = 0;
+		json_row(&jr, &m, "range", "1.2.3.0/24", NULL, false, &at);
+		if (n == 0) {
+			CHECK(strcmp(buf_cstr(&js), "{}") == 0, "empty map json");
+			CHECK(strcmp(buf_cstr(&jr), "{\"range\":\"1.2.3.0/24\"}") == 0, "empty json_row");
+		} else {
+			CHECK(strncmp(buf_cstr(&js), "{\"k00\":0", 8) == 0, "map json[%u] starts sorted: %.16s", n, js.p);
+			CHECK(strstr(buf_cstr(&jr), "\"range\":\"1.2.3.0/24\"") != NULL &&
+				      strncmp(buf_cstr(&jr), "{\"k00\":0", 8) == 0,
+			      "json_row[%u] sorted: %.24s", n, jr.p);
+		}
+		buf_free(&js);
+		buf_free(&jr);
+	}
+}
+
+static void test_hashtab(void)
+{
+	/* ht64: zero key inserted first, then non-zero keys triggering alloc, reserve, and rehash */
+	ht64 t64;
+	ht64_init(&t64);
+	uint32_t out = 0;
+	CHECK(!ht64_get(&t64, 0, &out), "ht64 empty get(0)");
+	CHECK(!ht64_get_or_put(&t64, 0, 42, &out) && out == 42 && t64.len == 1, "ht64 insert 0 first");
+	CHECK(ht64_get_or_put(&t64, 0, 99, &out) && out == 42 && t64.len == 1, "ht64 dup 0 keeps old val");
+	bool ok64 = true;
+	for (uint64_t i = 1; i <= 4000; i++) {
+		if (ht64_get_or_put(&t64, i * 17, (uint32_t)i, &out) || out != (uint32_t)i)
+			ok64 = false;
+	}
+	ht64_reserve(&t64, 6000);
+	if (!ht64_get(&t64, 0, &out) || out != 42)
+		ok64 = false;
+	for (uint64_t i = 1; i <= 4000; i++) {
+		if (!ht64_get(&t64, i * 17, &out) || out != (uint32_t)i)
+			ok64 = false;
+	}
+	CHECK(ok64 && t64.len == 4001, "ht64 zero + 4000 keys across rehashes");
+	ht64_free(&t64);
+
+	/* ht16: all-zero key inserted first, then 4000 keys across rehashes */
+	ht16 t16;
+	ht16_init(&t16);
+	uint8_t zero[16] = {0};
+	CHECK(!ht16_get(&t16, zero, &out), "ht16 empty get(zero)");
+	CHECK(!ht16_get_or_put(&t16, zero, 77, &out) && out == 77 && t16.len == 1, "ht16 insert zero first");
+	CHECK(ht16_get_or_put(&t16, zero, 88, &out) && out == 77 && t16.len == 1, "ht16 dup zero keeps old val");
+	bool ok16 = true;
+	for (uint32_t i = 1; i <= 4000; i++) {
+		uint8_t k[16];
+		sha256_16((const uint8_t *)&i, sizeof i, k);
+		if (ht16_get_or_put(&t16, k, i, &out) || out != i)
+			ok16 = false;
+	}
+	ht16_reserve(&t16, 6000);
+	if (!ht16_get(&t16, zero, &out) || out != 77)
+		ok16 = false;
+	for (uint32_t i = 1; i <= 4000; i++) {
+		uint8_t k[16];
+		sha256_16((const uint8_t *)&i, sizeof i, k);
+		if (!ht16_get(&t16, k, &out) || out != i)
+			ok16 = false;
+	}
+	CHECK(ok16 && t16.len == 4001, "ht16 zero + 4000 keys across rehashes");
+	ht16_free(&t16);
+}
+
+static void test_sha256_and_utf8(void)
+{
+	uint8_t msg[1024];
+	for (size_t i = 0; i < sizeof msg; i++)
+		msg[i] = (uint8_t)(i * 73 + 19);
+	static const size_t lens[] = {0, 1, 55, 56, 63, 64, 65, 119, 128, 300, 1024};
+	bool sha_ok = true;
+	for (size_t i = 0; i < sizeof lens / sizeof lens[0]; i++) {
+		uint8_t a[32], b[32];
+		sha256_force_portable(false);
+		sha256(msg, lens[i], a);
+		sha256_force_portable(true);
+		sha256(msg, lens[i], b);
+		if (memcmp(a, b, 32) != 0)
+			sha_ok = false;
+	}
+	sha256_force_portable(false);
+	CHECK(sha_ok, "sha256 accelerated matches portable");
+
+	/* UTF-8 SWAR boundary tests across all alignments 0..16 */
+	bool utf_ok = true;
+	for (size_t pad = 0; pad <= 16; pad++) {
+		uint8_t buf[40];
+		memset(buf, 'a', sizeof buf);
+		if (!utf8_valid(buf, pad + 16))
+			utf_ok = false;
+		buf[pad] = 0xC3;
+		buf[pad + 1] = 0xA9; /* U+00E9 */
+		if (!utf8_valid(buf, pad + 16))
+			utf_ok = false;
+		buf[pad] = 0xFF; /* invalid byte */
+		if (utf8_valid(buf, pad + 16))
+			utf_ok = false;
+	}
+	CHECK(utf_ok, "utf8_valid across 8-byte SWAR boundaries");
+}
+
+static void test_ds_dedup(void)
+{
+	/* Verify datasec fast-paths for 0, 1, 2, 28, 29, 64-byte strings and maps */
+	for (int dedup_rec = 0; dedup_rec <= 1; dedup_rec++) {
+		datasec d;
+		ds_init(&d, true);
+		d.dedup_records = dedup_rec != 0;
+		char s28[29], s29[30], s64[65];
+		memset(s28, 'a', 28); s28[28] = 0;
+		memset(s29, 'b', 29); s29[29] = 0;
+		memset(s64, 'c', 64); s64[64] = 0;
+		mval items[12] = {
+			{.type = T_STRING, .s = (const uint8_t *)"a", .n = 1},
+			{.type = T_STRING, .s = (const uint8_t *)"", .n = 0},
+			{.type = T_STRING, .s = (const uint8_t *)"b", .n = 1},
+			{.type = T_STRING, .s = (const uint8_t *)"x", .n = 1},
+			{.type = T_STRING, .s = (const uint8_t *)"cc", .n = 2},
+			{.type = T_STRING, .s = (const uint8_t *)"US", .n = 2},
+			{.type = T_STRING, .s = (const uint8_t *)"s28", .n = 3},
+			{.type = T_STRING, .s = (const uint8_t *)s28, .n = 28},
+			{.type = T_STRING, .s = (const uint8_t *)"s29", .n = 3},
+			{.type = T_STRING, .s = (const uint8_t *)s29, .n = 29},
+			{.type = T_STRING, .s = (const uint8_t *)"s64", .n = 3},
+			{.type = T_STRING, .s = (const uint8_t *)s64, .n = 64},
+		};
+		mval rec = {.type = T_MAP, .n = 6, .items = items};
+		uint32_t off1 = 0, off2 = 0;
+		CHECK(ds_record(&d, &rec, &off1) == 0 && ds_record(&d, &rec, &off2) == 0, "ds_record[%d]", dedup_rec);
+		if (dedup_rec)
+			CHECK(off1 == off2, "ds_record dedup reuses offset");
+		mdec dec = {.buf = d.buf.p, .len = d.buf.len};
+		arena a;
+		arena_init(&a);
+		dnode *v1 = NULL, *v2 = NULL;
+		uint64_t next;
+		CHECK(mdec_value(&dec, off1, &a, &v1, &next) == 0 && mdec_value(&dec, off2, &a, &v2, &next) == 0,
+		      "ds_record decode[%d]", dedup_rec);
+		buf_t j1 = {0}, j2 = {0};
+		dnode_json(v1, &j1);
+		dnode_json(v2, &j2);
+		CHECK(strcmp(buf_cstr(&j1), buf_cstr(&j2)) == 0, "ds_record roundtrip equal[%d]", dedup_rec);
+		buf_free(&j1);
+		buf_free(&j2);
+		arena_free(&a);
+		ds_free(&d);
+	}
+}
+
 int main(void)
 {
 	test_networks();
 	test_cidrs();
 	test_numbers();
+	test_json_string();
+	test_map_sort();
+	test_hashtab();
+	test_sha256_and_utf8();
+	test_ds_dedup();
 	test_flags();
 	test_types();
 	test_template_values();

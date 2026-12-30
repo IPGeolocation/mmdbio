@@ -55,7 +55,10 @@ void json_string(buf_t *out, const uint8_t *s, size_t n);
 void json_float(buf_t *out, double f, int bits);
 void json_u128(buf_t *out, uint64_t hi, uint64_t lo);
 void json_base64(buf_t *out, const uint8_t *s, size_t n);
-/* A map's pair indexes in bytewise key order (malloc'd). */
+/* A map's pair indexes in bytewise key order. dnode_sort_pairs uses stack
+ * when v->n <= stack_cap and allocates otherwise (free iff return != stack). */
+#define DNODE_SORT_STACK 32
+uint32_t *dnode_sort_pairs(const dnode *v, uint32_t *stack, size_t stack_cap);
 uint32_t *dnode_sorted_pairs(const dnode *v);
 /* The decoded value as an encoder value (strings stay where they are). */
 mval *dnode_to_mval(arena *a, const dnode *v);

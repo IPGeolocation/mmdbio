@@ -91,6 +91,8 @@ struct row_source {
 	bool started, done, jsonl, need_comma;
 	jnode first;
 	char *jnet, *jstart, *jend;
+	size_t jnet_len, jstart_len, jend_len;
+	buf_t jpath;
 };
 
 static char *dupn(const char *s, size_t n)
@@ -970,8 +972,8 @@ static int fields_record(row_source *s, mval **out, char *why, size_t wl)
 
 static int jconv(row_source *s, const jnode *v, buf_t *path, mval *out, bool *omit, char *why, size_t wl);
 
-static int jconv_members(row_source *s, const jnode *obj, buf_t *path, bool top, const char *skip1,
-			 const char *skip2, const char *skip3, mval *out, char *why, size_t wl)
+static int jconv_members(row_source *s, const jnode *obj, buf_t *path, bool top, const char *skip1, size_t sl1,
+			 const char *skip2, size_t sl2, const char *skip3, size_t sl3, mval *out, char *why, size_t wl)
 {
 	mval *items = arena_alloc(&s->a, sizeof *items * (2 * (size_t)obj->n + 2));
 	uint32_t k = 0;
@@ -980,9 +982,9 @@ static int jconv_members(row_source *s, const jnode *obj, buf_t *path, bool top,
 		const char *key = obj->keys[i];
 		size_t kl = obj->klens[i];
 		if (top) {
-			if ((skip1 && strlen(skip1) == kl && memcmp(skip1, key, kl) == 0) ||
-			    (skip2 && strlen(skip2) == kl && memcmp(skip2, key, kl) == 0) ||
-			    (skip3 && strlen(skip3) == kl && memcmp(skip3, key, kl) == 0))
+			if ((skip1 && sl1 == kl && memcmp(skip1, key, kl) == 0) ||
+			    (skip2 && sl2 == kl && memcmp(skip2, key, kl) == 0) ||
+			    (skip3 && sl3 == kl && memcmp(skip3, key, kl) == 0))
 				continue;
 			if (!keep_key(s->o, key, kl))
 				continue;
@@ -1036,7 +1038,7 @@ static int jconv(row_source *s, const jnode *v, buf_t *path, mval *out, bool *om
 			snprintf(why, wl, "\"%s\" is an object, not %s", (const char *)path->p, vtype_name(t));
 			return -1;
 		}
-		return jconv_members(s, v, path, false, NULL, NULL, NULL, out, why, wl);
+		return jconv_members(s, v, path, false, NULL, 0, NULL, 0, NULL, 0, out, why, wl);
 	case JN_ARR: {
 		if (t != VT_NONE && t != VT_ARRAY) {
 			snprintf(why, wl, "\"%s\" is an array, not %s", (const char *)path->p, vtype_name(t));
@@ -1126,8 +1128,9 @@ static const jnode *member(const jnode *obj, const char *key)
 {
 	if (!key)
 		return NULL;
+	size_t kl = strlen(key);
 	for (uint32_t i = 0; i < obj->n; i++)
-		if (strlen(key) == obj->klens[i] && memcmp(obj->keys[i], key, obj->klens[i]) == 0)
+		if (kl == obj->klens[i] && memcmp(obj->keys[i], key, kl) == 0)
 			return &obj->items[i];
 	return NULL;
 }
@@ -1142,11 +1145,15 @@ static int detect_json_columns(row_source *s, const jnode *obj)
 	}
 	int net, a, b;
 	pick_columns(s->o, names, lens, (int)obj->n, &net, &a, &b);
-	if (net >= 0)
+	if (net >= 0) {
 		s->jnet = dupn(names[net], lens[net]);
+		s->jnet_len = lens[net];
+	}
 	if (a >= 0 && b >= 0) {
 		s->jstart = dupn(names[a], lens[a]);
+		s->jstart_len = lens[a];
 		s->jend = dupn(names[b], lens[b]);
+		s->jend_len = lens[b];
 	}
 	free(names);
 	free(lens);
@@ -1204,10 +1211,10 @@ static row_status json_row_object(row_source *s, const jnode *obj, row *out, cha
 			return ROW_FATAL;
 		return fields_record(s, &out->rec, why, wl) < 0 ? ROW_BAD : ROW_OK;
 	}
-	buf_t path = {0};
+	s->jpath.len = 0;
 	mval *rec = arena_alloc(&s->a, sizeof *rec);
-	int rc = jconv_members(s, obj, &path, true, s->jnet, s->jstart, s->jend, rec, why, wl);
-	buf_free(&path);
+	int rc = jconv_members(s, obj, &s->jpath, true, s->jnet, s->jnet_len, s->jstart, s->jstart_len, s->jend,
+			       s->jend_len, rec, why, wl);
 	if (rc < 0)
 		return ROW_BAD;
 	out->rec = rec;
@@ -1222,18 +1229,17 @@ static row_status json_keyed(row_source *s, const char *key, size_t klen, const 
 		snprintf(why, wl, "invalid network \"%.*s\"", (int)(klen > 80 ? 80 : klen), key);
 		return ROW_BAD;
 	}
-	buf_t path = {0};
+	s->jpath.len = 0;
 	mval *rec = arena_alloc(&s->a, sizeof *rec);
 	int rc;
 	if (v->type == JN_OBJ) {
-		rc = jconv_members(s, v, &path, true, NULL, NULL, NULL, rec, why, wl);
+		rc = jconv_members(s, v, &s->jpath, true, NULL, 0, NULL, 0, NULL, 0, rec, why, wl);
 	} else {
 		bool om;
-		rc = jconv(s, v, &path, rec, &om, why, wl);
+		rc = jconv(s, v, &s->jpath, rec, &om, why, wl);
 		if (rc == 0 && om)
 			*rec = (mval){.type = T_STRING, .s = (const uint8_t *)"", .n = 0};
 	}
-	buf_free(&path);
 	if (rc < 0)
 		return ROW_BAD;
 	out->rec = rec;
@@ -1484,6 +1490,7 @@ void rows_close(row_source *s)
 	free(s->jnet);
 	free(s->jstart);
 	free(s->jend);
+	buf_free(&s->jpath);
 	in_close(s->pin.in);
 	free(s->pin.pre);
 	arena_free(&s->a);

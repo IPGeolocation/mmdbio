@@ -36,44 +36,51 @@ void mval_sort_map(mval *m)
 
 int append_control(buf_t *b, int type, size_t size)
 {
-	uint8_t first = type <= 7 ? (uint8_t)(type << 5) : 0;
-	uint8_t extra[3];
-	int nextra = 0;
+	uint8_t out[5];
+	int n = 1;
+	out[0] = type <= 7 ? (uint8_t)(type << 5) : 0;
+	if (type > 7)
+		out[n++] = (uint8_t)(type - 7);
 	if (size < 29) {
-		first |= (uint8_t)size;
+		out[0] |= (uint8_t)size;
 	} else if (size < 285) {
-		first |= 29;
-		extra[nextra++] = (uint8_t)(size - 29);
+		out[0] |= 29;
+		out[n++] = (uint8_t)(size - 29);
 	} else if (size < 65821) {
-		first |= 30;
+		out[0] |= 30;
 		size_t s = size - 285;
-		extra[nextra++] = (uint8_t)(s >> 8);
-		extra[nextra++] = (uint8_t)s;
+		out[n++] = (uint8_t)(s >> 8);
+		out[n++] = (uint8_t)s;
 	} else if (size <= MMDB_MAX_SIZE) {
-		first |= 31;
+		out[0] |= 31;
 		size_t s = size - 65821;
-		extra[nextra++] = (uint8_t)(s >> 16);
-		extra[nextra++] = (uint8_t)(s >> 8);
-		extra[nextra++] = (uint8_t)s;
+		out[n++] = (uint8_t)(s >> 16);
+		out[n++] = (uint8_t)(s >> 8);
+		out[n++] = (uint8_t)s;
 	} else {
 		err_set("cannot store %zu bytes or items in one MMDB value (max %u)", size, MMDB_MAX_SIZE);
 		return -1;
 	}
-	buf_push(b, first);
-	if (type > 7)
-		buf_push(b, (uint8_t)(type - 7));
-	buf_append(b, extra, (size_t)nextra);
+	buf_append(b, out, (size_t)n);
 	return 0;
 }
 
 void append_uint(buf_t *b, int type, uint64_t v)
 {
-	int n = 0;
+	int nb = 0;
 	for (uint64_t x = v; x; x >>= 8)
-		n++;
-	append_control(b, type, (size_t)n);
-	for (int i = n - 1; i >= 0; i--)
-		buf_push(b, (uint8_t)(v >> (8 * i)));
+		nb++;
+	uint8_t out[12];
+	int n = 0;
+	if (type <= 7) {
+		out[n++] = (uint8_t)((type << 5) | nb);
+	} else {
+		out[n++] = (uint8_t)nb;
+		out[n++] = (uint8_t)(type - 7);
+	}
+	for (int i = nb - 1; i >= 0; i--)
+		out[n++] = (uint8_t)(v >> (8 * i));
+	buf_append(b, out, (size_t)n);
 }
 
 int pointer_size(uint32_t off)
@@ -145,8 +152,17 @@ void siphash128(const uint8_t *in, size_t n, uint8_t out[16])
 		v0 ^= m;
 	}
 	uint64_t b = (uint64_t)n << 56;
-	for (size_t i = 0; i < (n & 7); i++)
-		b |= (uint64_t)in[full + i] << (8 * i);
+	const uint8_t *tail = in + full;
+	switch (n & 7) {
+	case 7: b |= (uint64_t)tail[6] << 48; /* fall through */
+	case 6: b |= (uint64_t)tail[5] << 40; /* fall through */
+	case 5: b |= (uint64_t)tail[4] << 32; /* fall through */
+	case 4: b |= (uint64_t)tail[3] << 24; /* fall through */
+	case 3: b |= (uint64_t)tail[2] << 16; /* fall through */
+	case 2: b |= (uint64_t)tail[1] << 8;  /* fall through */
+	case 1: b |= (uint64_t)tail[0];       /* fall through */
+	default: break;
+	}
 	v3 ^= b;
 	SIPROUND;
 	SIPROUND;
@@ -356,21 +372,22 @@ static int ds_shared(datasec *d, const mval *v)
 	size_t clen = d->scratch.len;
 	uint8_t h[16];
 	siphash128(d->scratch.p, clen, h);
-	uint32_t off;
-	bool known = ht16_get(&d->seen, h, &off);
+	uint64_t start = ds_size(d);
+	bool worth_store = start < UINT32_MAX &&
+			   (d->dedup_records || (size_t)pointer_size((uint32_t)start) < clen);
+	uint32_t off = UINT32_MAX;
+	bool known;
+	if (worth_store)
+		known = ht16_get_or_put(&d->seen, h, (uint32_t)start, &off);
+	else
+		known = ht16_get(&d->seen, h, &off);
 	if (known && (size_t)pointer_size(off) < clen) {
 		append_pointer(&d->buf, off);
 	} else {
-		uint64_t start = ds_size(d);
 		if (ds_inline(d, full) < 0)
 			return -1;
-		if (!known) {
-			if (start >= UINT32_MAX)
-				return 0;
-			off = (uint32_t)start;
-			uint32_t dummy;
-			ht16_get_or_put(&d->seen, h, off, &dummy);
-		}
+		if (!known && !worth_store)
+			return 0;
 	}
 	if ((size_t)pointer_size(off) >= clen || off == UINT32_MAX)
 		return 0;
@@ -392,54 +409,89 @@ static int ds_write(datasec *d, const mval *v)
 		return ds_shared(d, v);
 	if (!d->dedup || !cacheable(v))
 		return ds_inline(d, v);
-	d->scratch.len = 0;
-	if (canonical(&d->scratch, v) < 0)
-		return -1;
-	size_t clen = d->scratch.len;
+	bool flat = v->type == T_STRING || v->type == T_BYTES;
+	/* 0- or 1-byte string/bytes encode to 1-2 bytes, never beating a 2-byte
+	 * pointer. Skip hashing and table lookup unless ds_record shares d->seen. */
+	if (flat && v->n <= 1 && !d->dedup_records)
+		return append_scalar(&d->buf, v);
+
+	const uint8_t *cp;
+	size_t clen;
+	uint8_t small[32];
+	if (flat && v->n < 29) {
+		small[0] = (uint8_t)((v->type << 5) | v->n);
+		if (v->n)
+			memcpy(small + 1, v->s, v->n);
+		cp = small;
+		clen = 1 + (size_t)v->n;
+	} else {
+		d->scratch.len = 0;
+		if (canonical(&d->scratch, v) < 0)
+			return -1;
+		cp = d->scratch.p;
+		clen = d->scratch.len;
+	}
+
 	uint8_t h[16];
-	siphash128(d->scratch.p, clen, h);
+	siphash128(cp, clen, h);
+	uint64_t start = ds_size(d);
+	bool worth_store = start <= UINT32_MAX &&
+			   (d->dedup_records || (size_t)pointer_size((uint32_t)start) < clen);
 	uint32_t off;
-	if (ht16_get(&d->seen, h, &off)) {
-		if ((size_t)pointer_size(off) < clen) {
-			append_pointer(&d->buf, off);
+	if (worth_store) {
+		if (ht16_get_or_put(&d->seen, h, (uint32_t)start, &off)) {
+			if ((size_t)pointer_size(off) < clen) {
+				append_pointer(&d->buf, off);
+				return 0;
+			}
+			if (flat) {
+				buf_append(&d->buf, cp, clen);
+				return 0;
+			}
+			return ds_inline(d, v);
+		}
+		if (flat) {
+			buf_append(&d->buf, cp, clen);
 			return 0;
 		}
 		return ds_inline(d, v);
 	}
-	uint64_t start = ds_size(d);
-	if (ds_inline(d, v) < 0)
-		return -1;
-	if (start <= UINT32_MAX) {
-		uint32_t dummy;
-		ht16_get_or_put(&d->seen, h, (uint32_t)start, &dummy);
+	if (ht16_get(&d->seen, h, &off) && (size_t)pointer_size(off) < clen) {
+		append_pointer(&d->buf, off);
+		return 0;
 	}
-	return 0;
+	if (flat) {
+		buf_append(&d->buf, cp, clen);
+		return 0;
+	}
+	return ds_inline(d, v);
 }
 
 int ds_record(datasec *d, const mval *v, uint32_t *out)
 {
-	uint8_t h[16] = {0};
+	uint64_t start = ds_size(d);
 	if (d->dedup_records) {
 		d->scratch.len = 0;
 		if (canonical(&d->scratch, v) < 0)
 			return -1;
+		uint8_t h[16];
 		siphash128(d->scratch.p, d->scratch.len, h);
 		uint32_t off;
-		if (ht16_get(&d->seen, h, &off)) {
+		if (start <= UINT32_MAX) {
+			if (ht16_get_or_put(&d->seen, h, (uint32_t)start, &off)) {
+				*out = off;
+				return 0;
+			}
+		} else if (ht16_get(&d->seen, h, &off)) {
 			*out = off;
 			return 0;
 		}
 	}
-	uint64_t start = ds_size(d);
 	if (ds_inline(d, v) < 0)
 		return -1;
 	if (ds_size(d) > UINT32_MAX) {
 		err_set("data section exceeds the 4 GiB the MMDB format can address");
 		return -1;
-	}
-	if (d->dedup_records) {
-		uint32_t dummy;
-		ht16_get_or_put(&d->seen, h, (uint32_t)start, &dummy);
 	}
 	*out = (uint32_t)start;
 	if (d->buf.len >= FLUSH_AT)

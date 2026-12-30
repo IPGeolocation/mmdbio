@@ -278,10 +278,12 @@ typedef struct {
 	/* the record cache */
 	ht64 cache_ix;
 	cached *cache;
-	size_t ncache, cache_bytes;
+	size_t ncache, cache_cap, cache_bytes;
 	arena ar;
 	buf_t js, one;
 	buf_t *cells;
+	const char **cp;
+	size_t *cl;
 } exporter;
 
 static bool wanted(const exporter *x, u128 ip, int bit, bool is4)
@@ -333,21 +335,18 @@ static void render(exporter *x, const dnode *v, cached *ce)
 	case OUT_TSV: {
 		/* every cell after the range, each with its delimiter before it */
 		size_t n = x->cols.n;
-		const char **cp = xcalloc(n + 1, sizeof *cp);
-		size_t *cl = xcalloc(n + 1, sizeof *cl);
-		cp[0] = "";
+		x->cp[0] = "";
+		x->cl[0] = 0;
 		for (size_t i = 0; i < n; i++) {
 			x->cells[i].len = 0;
 			const dnode *f = column_value(v, x->cols.names[i]);
 			if (f)
 				cell_text(f, &x->cells[i]);
-			cp[i + 1] = x->cells[i].p ? (const char *)x->cells[i].p : "";
-			cl[i + 1] = x->cells[i].len;
+			x->cp[i + 1] = x->cells[i].p ? (const char *)x->cells[i].p : "";
+			x->cl[i + 1] = x->cells[i].len;
 		}
 		js->len = 0;
-		row_append(js, x->delim, cp, cl, n + 1);
-		free(cp);
-		free(cl);
+		row_append(js, x->delim, x->cp, x->cl, n + 1);
 		break;
 	}
 	default:
@@ -381,7 +380,10 @@ static cached *entry(exporter *x, uint64_t off, u128 ip, int bit, bool collect)
 		go_logf("Warning: failed to decode network %s: %s", fmt_net(ip, bit, n), err_msg());
 		return NULL;
 	}
-	x->cache = xrealloc(x->cache, (x->ncache + 1) * sizeof *x->cache);
+	if (x->ncache == x->cache_cap) {
+		x->cache_cap = x->cache_cap ? x->cache_cap * 2 : 1024;
+		x->cache = xrealloc(x->cache, x->cache_cap * sizeof *x->cache);
+	}
 	cached *ce = &x->cache[x->ncache];
 	memset(ce, 0, sizeof *ce);
 	ce->matches = matches_all(v, x->conds, x->nconds);
@@ -499,6 +501,8 @@ static int run_export(command *c, int argc, char **argv)
 			columns_sort(&x.cols);
 		}
 		x.cells = xcalloc(x.cols.n + 1, sizeof *x.cells);
+		x.cp = xcalloc(x.cols.n + 1, sizeof *x.cp);
+		x.cl = xcalloc(x.cols.n + 1, sizeof *x.cl);
 	}
 
 	FILE *out = stdout;
@@ -555,29 +559,31 @@ static int run_export(command *c, int argc, char **argv)
 			break;
 		case OUT_JSON:
 			fmt_net(ip, bit, n);
-			fputs(first ? "\n  " : ",\n  ", out);
+			x.one.len = 0;
+			buf_append(&x.one, first ? "\n  " : ",\n  ", first ? 3 : 4);
 			first = false;
-			x.js.len = 0;
-			json_string(&x.js, (const uint8_t *)n, strlen(n));
-			fwrite(x.js.p, 1, x.js.len, out);
-			fputs(": ", out);
-			fwrite(ce->text, 1, ce->len, out);
+			json_string(&x.one, (const uint8_t *)n, strlen(n));
+			buf_append(&x.one, ": ", 2);
+			buf_append(&x.one, ce->text, ce->len);
+			fwrite(x.one.p, 1, x.one.len, out);
 			records++;
 			break;
 		case OUT_JSONL:
 			fmt_net(ip, bit, n);
-			x.js.len = 0;
-			json_string(&x.js, (const uint8_t *)n, strlen(n));
-			fwrite(ce->text, 1, ce->at, out);
-			fwrite(x.js.p, 1, x.js.len, out);
-			fwrite(ce->text + ce->at, 1, ce->len - ce->at, out);
-			fputc('\n', out);
+			x.one.len = 0;
+			buf_append(&x.one, ce->text, ce->at);
+			json_string(&x.one, (const uint8_t *)n, strlen(n));
+			buf_append(&x.one, ce->text + ce->at, ce->len - ce->at);
+			buf_push(&x.one, '\n');
+			fwrite(x.one.p, 1, x.one.len, out);
 			records++;
 			break;
 		default: /* csv, tsv */
 			fmt_net(ip, bit, n);
-			fputs(n, out);
-			fwrite(ce->text, 1, ce->len, out);
+			x.one.len = 0;
+			buf_append(&x.one, n, strlen(n));
+			buf_append(&x.one, ce->text, ce->len);
+			fwrite(x.one.p, 1, x.one.len, out);
 			records++;
 		}
 	}
@@ -624,6 +630,8 @@ static int run_export(command *c, int argc, char **argv)
 	for (size_t i = 0; x.cells && i < x.cols.n + 1; i++)
 		buf_free(&x.cells[i]);
 	free(x.cells);
+	free(x.cp);
+	free(x.cl);
 	columns_free(&x.cols);
 	for (size_t i = 0; i < where->n; i++) {
 		free(x.conds[i].path);
